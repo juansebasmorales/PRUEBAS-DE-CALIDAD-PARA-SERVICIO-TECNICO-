@@ -183,12 +183,54 @@ def _norm(t: str) -> str:
     return re.sub(r"[^a-z0-9]", "", t)
 
 
-def _id_en_lista(lista: list[dict], pid: str, nombre: str) -> str | None:
-    """La lista de la orden manda: primero por id, si no por nombre (sin tildes, mayúsculas ni signos)."""
-    if any(x.get("id") == pid for x in lista):
-        return pid
+# palabras clave por prueba del programa, para listas de otras empresas o de torres (escritorio), donde los ids y
+# nombres no son los de portátil. Se comparan sin tildes ni signos; la primera palabra que aparezca gana.
+CLAVES = {
+    "teclado": ("teclado", "keyboard"),
+    "discos": ("sentinel", "crystal", "saluddedisco", "discoduro", "pruebadedisco", "disco", "hdd"),
+    "hdtune": ("hdtune", "ssd", "velocidaddedisco"),
+    "temperatura": ("temperatura", "hwinfo", "hwmonitor"),
+    "pantalla": ("pantalla", "ismylcd", "display", "lcd"),
+    "camara": ("camara", "webcam"),
+    "microfono": ("microfono", "audiorecorder", "grabacion"),
+    "hdmi": ("hdmi", "vga", "displayport", "salidadevideo", "monitor"),
+    "licencia+office": ("licencia", "activacion", "windowsoffice"),
+    "carga": ("cargadebateria", "cargador", "carga"),
+    "bateria": ("informedebateria", "bateria"),
+    "red": ("cablederede", "ethernet", "rj45", "redcableada", "puertodered", "lan"),
+    "wifi": ("wifi", "inalambric", "wireless"),
+    "bluetooth": ("bluetooth",),
+    "usb": ("usb",),
+    "aida": ("aida",),
+    "sonido": ("altavoces", "parlante", "sonido", "speaker", "bocina"),
+    "jack": ("jack", "auricular", "audifono", "headphone", "audiofrontal"),
+    "dvd": ("dvd", "unidadoptica", "lectoracd", "quemador", "unidadcd"),
+    "controladores": ("controlador", "driver", "administradordedispositivos"),
+    "touchpad": ("touchpad", "mousepad", "panaltactil", "paneltactil"),
+}
+
+
+def _id_en_lista(lista: list[dict], pid: str, nombre: str, programa: str = "") -> str | None:
+    """
+    La lista de la orden manda: primero por id (si el nombre también se parece o no hay nombre), luego por nombre
+    exacto (sin tildes, mayúsculas ni signos) y al final por palabras clave (listas de torres o de otras empresas).
+    """
     n = _norm(nombre)
-    return next((x.get("id") for x in lista if _norm(x.get("nombre", "")) == n), None)
+    por_id = next((x for x in lista if x.get("id") == pid), None)
+    if por_id is not None:
+        nom = _norm(por_id.get("nombre", ""))
+        claves = CLAVES.get(programa, ())
+        # en una lista de torre el p05 puede ser otra prueba: el id solo vale si el nombre no contradice
+        if not nom or nom == n or not claves or any(c in nom for c in claves):
+            return pid
+    exacto = next((x.get("id") for x in lista if _norm(x.get("nombre", "")) == n), None)
+    if exacto:
+        return exacto
+    for clave in CLAVES.get(programa, ()):
+        for x in lista:
+            if clave in _norm(x.get("nombre", "")):
+                return x.get("id")
+    return None
 
 
 def _combinar(items: list[dict]) -> dict | None:
@@ -215,11 +257,13 @@ def armar_resultados(pasos: list[dict], lista: list[dict], aida_existe: bool) ->
     orden. Las pruebas del programa que no están en la página van solo en el reporte PDF.
     """
     por_id = {p["id"]: p for p in pasos}
-    resultados, origen = [], {}
+    resultados, origen, usados = [], {}, set()
     for programa, pid, nombre in EQUIVALENCIAS:
-        destino = _id_en_lista(lista, pid, nombre)
+        libres = [x for x in lista if x.get("id") not in usados]
+        destino = _id_en_lista(libres, pid, nombre, programa)
         if not destino or destino in origen:
             continue
+        usados.add(destino)   # aunque la prueba no se haya corrido: otra prueba no se la queda
         if programa == "aida":
             if not aida_existe:
                 continue
@@ -366,6 +410,16 @@ def armar_archivos(carpeta: str, orden: str, origen: dict, datos: dict, limite: 
         if paso.get("estado") != "FALLA":
             for k, rel in enumerate(paso.get("fotos", [])[1:], 2):
                 foto(pid, rel, k, False)
+
+    # fotos de pruebas que no están en la lista de la orden (p. ej. torres): van con las fotos generales
+    puestas = {rel for paso in origen.values() for rel in paso.get("fotos", [])}
+    for paso in datos.get("pasos") or []:
+        sueltas = [rel for rel in paso.get("fotos", []) if rel not in puestas]
+        for k, rel in enumerate(sueltas, 1):
+            puestas.add(rel)
+            liviana = _foto_liviana(os.path.join(carpeta, rel.replace("/", os.sep)),
+                                    os.path.join(salida, f"general-{paso.get('id', 'prueba')}-{k}.jpg"))
+            agregar({"nombre": os.path.basename(liviana), "tipo": "image/jpeg"}, liviana)
     return archivos
 
 

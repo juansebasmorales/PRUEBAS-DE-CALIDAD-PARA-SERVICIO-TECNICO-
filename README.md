@@ -1,4 +1,4 @@
-# PRUEBAS v22.5 — recorrido de diagnóstico con evidencia automática
+# PRUEBAS v22.6 — recorrido de diagnóstico con evidencia automática
 
 `PRUEBAS.exe` guía al técnico por todas las pruebas de un equipo, **detecta sola** todo lo que se puede detectar
 y **toma una foto de la pantalla** como evidencia de cada prueba. Al terminar deja el checklist en HTML con las
@@ -47,6 +47,10 @@ PRUEBAS\
    prueba** o seguir con las pendientes. El reporte se genera solo y con **GENERAR REPORTE** se vuelve a generar.
 
 Si se cierra a la mitad, al escribir la misma orden pregunta si continuar donde quedó.
+
+**PRUEBA SUELTA** (pantalla principal): sin orden ni página. Sale la lista de pruebas, se elige cualquiera y se
+pulsa **PROBAR ESTA** (o doble clic); se pueden correr las que se quiera, en cualquier orden. Queda en
+`Informes\SUELTA_<fecha>\`.
 
 ## config.json
 

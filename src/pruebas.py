@@ -30,7 +30,7 @@ import pagina_ui
 import reporte
 import ventanas as win
 
-VERSION = "22.5"
+VERSION = "22.6"
 
 if "__compiled__" in globals():
     BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -578,6 +578,9 @@ class App:
         tk.Button(form, text="INICIAR  ▶", font=("Segoe UI", 15, "bold"), bg="#0b5ed7", fg="white",
                   relief="flat", padx=26, pady=6, cursor="hand2", command=self._iniciar).grid(
             row=1, column=2, rowspan=2, padx=18, pady=(0, 14), sticky="e")
+        tk.Button(form, text="PRUEBA SUELTA (elegir una, sin orden)", font=("Segoe UI", 10, "bold"),
+                  bg="#e3e6ea", relief="flat", padx=12, cursor="hand2", command=self._prueba_suelta).grid(
+            row=3, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
         form.grid_columnconfigure(2, weight=1)
         self.ent_orden.bind("<Return>", lambda e: self._iniciar())
         self.ent_orden.focus_set()
@@ -832,7 +835,9 @@ class App:
                     continue
                 self._registro_envio(carpeta, envio)
                 txt = pagina.resumen(envio)
-                faltan = (envio.get("confirmacion") or {}).get("faltan_evidencia") or \
+                # lo que dice 'confirmar' (con las fotos ya subidas); el 'enviar' lo calcula ANTES de subirlas
+                conf = envio.get("confirmacion") or {}
+                faltan = conf["faltan_evidencia"] if conf.get("faltan_evidencia") is not None else \
                     (envio.get("respuesta") or {}).get("faltan_evidencia")
                 if faltan:
                     txt += " · ⚠ Falta foto en: " + ", ".join(faltan)
@@ -864,6 +869,7 @@ class App:
             self.lbl_envio.configure(text=("Página: " + self.envio_estado) if self.envio_estado else "")
 
     def _arrancar(self, orden: str, enlace: dict | None):
+        self.suelta = False
         self.enlace = enlace
         self.envio_estado = ""
         self.orden = orden
@@ -888,7 +894,25 @@ class App:
         self.root.iconify()
         self._trabajar(self._recorrido)
 
-    def _lanzar_informes(self):
+    def _prueba_suelta(self):
+        """Pruebas sueltas: sin orden ni página, se elige cualquier prueba de la lista y se corre sola."""
+        if self.trabajando:
+            return
+        self.cfg["tecnico"] = self.ent_tec.get().strip()
+        self.cfg["estres"] = bool(self.var_estres.get())
+        guardar_config(self.cfg)
+        self.suelta = True
+        self.enlace, self.envio_estado = None, ""
+        self.orden = "SUELTA_" + datetime.datetime.now().strftime("%Y%m%d_%H%M")
+        self.carpeta = os.path.join(INFORMES, self.orden)
+        os.makedirs(os.path.join(self.carpeta, "fotos"), exist_ok=True)
+        self.resultados = {}
+        self.pasos = self._armar_pasos()
+        self._lanzar_informes(aida=False)   # el de batería es rápido y lo usa 'Salud de batería'
+        self._pantalla_revision()
+        self.lbl_estado.configure(text="Pruebas sueltas: elige una y pulsa PROBAR ESTA (o doble clic)")
+
+    def _lanzar_informes(self, aida: bool = True):
         """Informe de batería y AIDA64 en segundo plano (no necesitan al técnico)."""
         def bateria():
             self.bat = detectar.reporte_bateria(os.path.join(self.carpeta, f"{self.orden}_BATERIA.html"),
@@ -896,6 +920,8 @@ class App:
             self.ev_bat.set()
         self.ev_bat.clear()
         threading.Thread(target=bateria, daemon=True).start()
+        if not aida:
+            return
         aida = self._ruta("aida")
         destino = os.path.join(self.carpeta, f"{self.orden}_AIDA.html")
         if os.path.isfile(aida) and not reporte.informe(self.carpeta, self.orden, "AIDA"):
@@ -1009,8 +1035,21 @@ class App:
         if paso.tipo == "fondo":
             hw = self._abrir(paso.herramienta)
             self.largas[paso.id] = hw or []
-            for h in hw or []:
-                win.minimizar(h)
+
+            def esconder():
+                # HWMonitor solo registra los máximos: se deja minimizado (a veces se vuelve a abrir al terminar
+                # de cargar, por eso se insiste unos segundos)
+                exes = self._exes_de(paso.herramienta) | HWMONITOR_EXES
+                fin = time.time() + 12
+                while time.time() < fin:
+                    propias = [h for h in win.ventanas() if win.exe_de(h) in exes and not win.es_aviso(h)]
+                    if propias:
+                        self.largas[paso.id] = propias   # su ventana real (no la de carga)
+                    for h in propias:
+                        if not win.user32.IsIconic(h):
+                            win.minimizar(h)
+                    time.sleep(0.5)
+            threading.Thread(target=esconder, daemon=True).start()
             return
         if paso.tipo == "preparar":
             hw = self._abrir(paso.herramienta)
@@ -1106,7 +1145,7 @@ class App:
                 h = max(vivas, key=win.area)
                 # HWMonitor: se dejan abiertas solo las temperaturas de CPU y GPU -> 1 foto (máx. 2)
                 compacto = paso.id == "temperatura" and win.solo_temperaturas(h)
-                fotos += self._fotos_paginas(paso, h, 2 if compacto else 3)
+                fotos += self._fotos_paginas(paso, h, 1 if compacto else 2)
             else:
                 f = self._foto(paso)
                 if f:
@@ -1228,6 +1267,35 @@ class App:
                 except OSError:
                     pass
 
+    def _limpiar_lanzador(self, destino: str, ruta: str):
+        """
+        Los portables (FC Portables / PortableApps) dejan 'PortableApps.comLauncherRuntimeData-*.ini' mientras corren.
+        Si la vez anterior no se cerraron bien, al abrir dicen 'did not close properly... start again manually' y NO
+        abren el programa. Si no hay ninguno corriendo, ese archivo sobra: se borra antes de abrir.
+        """
+        if not ruta.lower().endswith(".exe"):
+            return
+        data = os.path.join(os.path.dirname(ruta), "Data")
+        try:
+            sobrantes = [n for n in os.listdir(data) if n.lower().startswith("portableapps.comlauncherruntimedata")]
+        except OSError:
+            return
+        if not sobrantes:
+            return
+        try:
+            lista = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=15,
+                                   creationflags=0x08000000).stdout.lower()
+        except (OSError, subprocess.TimeoutExpired):
+            return
+        corriendo = {ln.split('","')[0].strip('"') for ln in lista.splitlines() if ln}
+        if corriendo & self._exes_de(destino):
+            return
+        for n in sobrantes:
+            try:
+                os.remove(os.path.join(data, n))
+            except OSError:
+                pass
+
     @staticmethod
     def _es_de_windows(destino: str) -> bool:
         return destino.startswith(("ms-settings:", "microsoft.windows.camera:", "shell:")) or destino.endswith(".msc")
@@ -1248,6 +1316,7 @@ class App:
         ruta, args = self._ruta(destino), self._args(destino)
         if not ruta or not os.path.exists(ruta):
             return False
+        self._limpiar_lanzador(destino, ruta)
         try:
             if ruta.lower().endswith(".exe"):
                 try:
@@ -1500,7 +1569,8 @@ class App:
             self.tabla.tag_configure(est or "PEND", background=color)
         self.tabla.tag_configure("ACTUAL", background="#cfe2ff")
         self.tabla.pack(fill="both", expand=True, pady=10)
-        self.tabla.bind("<Double-1>", lambda e: self._editar_comentario())
+        self.tabla.bind("<Double-1>", lambda e: self._repetir() if getattr(self, "suelta", False)
+                        else self._editar_comentario())
         self.botonera = tk.Frame(c, bg="#f4f5f7")
         self.botonera.pack(fill="x")
         self.fila_reportes = tk.Frame(c, bg="#f4f5f7")
@@ -1542,8 +1612,14 @@ class App:
                                  ("N/A", lambda: self._marcar("N/A"), "#5f6c7b")):
             tk.Button(self.botonera, text=texto, font=("Segoe UI", 10, "bold"), fg="white", bg=color,
                       relief="flat", padx=14, command=fn).pack(side="left", padx=(0, 6))
-        for texto, fn in (("Comentario...", self._editar_comentario), ("Repetir prueba", self._repetir),
-                          ("Continuar pendientes", self._continuar)):
+        if getattr(self, "suelta", False):
+            tk.Button(self.botonera, text="PROBAR ESTA  ▶", font=("Segoe UI", 10, "bold"), fg="white",
+                      bg="#0b5ed7", relief="flat", padx=14, command=self._repetir).pack(side="left", padx=(0, 6))
+            otros = (("Comentario...", self._editar_comentario),)
+        else:
+            otros = (("Comentario...", self._editar_comentario), ("Repetir prueba", self._repetir),
+                     ("Continuar pendientes", self._continuar))
+        for texto, fn in otros:
             tk.Button(self.botonera, text=texto, font=("Segoe UI", 10), relief="flat", bg="#e3e6ea", padx=10,
                       command=fn).pack(side="left", padx=(0, 6))
         tk.Button(self.botonera, text="Nueva orden", font=("Segoe UI", 10), relief="flat", bg="#e3e6ea",
@@ -1700,7 +1776,7 @@ class App:
         if self.trabajando:
             return
         self.orden, self.carpeta, self.resultados = "", "", {}
-        self.enlace, self.envio_estado = None, ""
+        self.enlace, self.envio_estado, self.suelta = None, "", False
         self._pantalla_inicio()
 
     def _salir(self):

@@ -267,7 +267,17 @@ def pid_de(hwnd: int) -> int:
     return pid.value
 
 
-def cerrar_del_todo(hwnds, carpeta_herramientas: str, espera: float = 2.0) -> None:
+def _vivo(pid: int) -> bool:
+    h = kernel32.OpenProcess(0x1000, False, pid)
+    if not h:
+        return False
+    codigo = wt.DWORD()
+    kernel32.GetExitCodeProcess(h, ctypes.byref(codigo))
+    kernel32.CloseHandle(h)
+    return codigo.value == 259  # STILL_ACTIVE
+
+
+def cerrar_del_todo(hwnds, carpeta_herramientas: str, espera: float = 6.0) -> None:
     """
     Cierra las ventanas (WM_CLOSE) y, si el programa sigue vivo (p. ej. se fue a la bandeja como Hard Disk
     Sentinel), termina su proceso. Solo termina programas de la carpeta de herramientas: nunca Windows ni apps.
@@ -282,18 +292,15 @@ def cerrar_del_todo(hwnds, carpeta_herramientas: str, espera: float = 2.0) -> No
     cerrar(hwnds)
     if not procesos:
         return
-    time.sleep(espera)
+    # se espera a que cierre solo (HD Tune tarda si estaba midiendo); forzarlo deja al lanzador portable
+    # con el aviso 'did not close properly' la próxima vez
+    fin = time.time() + espera
+    while time.time() < fin and any(_vivo(p) for p in procesos):
+        time.sleep(0.3)
     import subprocess
     for pid in procesos:
-        h = kernel32.OpenProcess(0x1000, False, pid)
-        if not h:
-            continue  # ya terminó
-        codigo = wt.DWORD()
-        kernel32.GetExitCodeProcess(h, ctypes.byref(codigo))
-        kernel32.CloseHandle(h)
-        if codigo.value != 259:  # STILL_ACTIVE
-            continue
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=0x08000000)
+        if _vivo(pid):
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, creationflags=0x08000000)
 
 
 def minimizar(hwnd: int) -> None:
