@@ -569,6 +569,71 @@ def _ejecutar_envio(clave: str, carpeta: str, envio: dict, aviso) -> dict:
     return envio
 
 
+# ------------------------------------------------------------------------------------------- carpetas guardadas
+def numero_orden(nombre: str) -> str:
+    """'OS-2567', '2567', 'OS-2567_SALIDA' -> '2567' (para reconocer una carpeta hecha sin la página)."""
+    base = re.sub(r"_SALIDA$", "", (nombre or "").upper())
+    return re.sub(r"\D", "", base).lstrip("0")
+
+
+def es_salida(nombre: str) -> bool:
+    return (nombre or "").upper().endswith("_SALIDA")
+
+
+def _leer_json(ruta: str) -> dict:
+    try:
+        with open(ruta, encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def carpeta_orden(informes: str, nombre: str) -> dict | None:
+    """Lo que hay guardado de una orden: pruebas hechas, enlace con la página y estado del envío."""
+    carpeta = os.path.join(informes, nombre)
+    estado = _leer_json(os.path.join(carpeta, "estado.json"))
+    resultados = estado.get("resultados") or {}
+    hechas = sum(1 for r in resultados.values() if (r or {}).get("estado"))
+    if not hechas or estado.get("no_enviar"):
+        return None   # sin pruebas, o el técnico la ocultó en 'Comprobar órdenes' (pruebas de ensayo)
+    datos = _leer_json(os.path.join(carpeta, "resultado.json"))
+    total = len(datos.get("pasos") or []) or None
+    enlace = estado.get("enlace")
+    envio = {}
+    if enlace:
+        envio = _leer_json(ruta_envio(carpeta, enlace.get("tipo") or ("salida" if es_salida(nombre) else "entrada")))
+    if not enlace:
+        situacion = "sin enlazar"
+    elif not envio:
+        situacion = "enlazada, sin enviar"
+    elif envio.get("estado") == "confirmado":
+        situacion = "enviada"
+    elif envio.get("estado") == "rechazado":
+        situacion = "la página la rechazó"
+    else:
+        situacion = "envío sin terminar"
+    try:
+        fecha = os.path.getmtime(os.path.join(carpeta, "estado.json"))
+    except OSError:
+        fecha = 0
+    return {"nombre": nombre, "carpeta": carpeta, "hechas": hechas, "total": total, "enlace": enlace,
+            "envio": envio, "situacion": situacion, "fecha": fecha, "tiene_datos": bool(datos.get("pasos"))}
+
+
+def carpetas_guardadas(informes: str) -> list[dict]:
+    """Todas las órdenes con pruebas en 'Informes' (menos las pruebas sueltas), las más nuevas primero."""
+    res = []
+    if os.path.isdir(informes):
+        for nombre in os.listdir(informes):
+            if nombre.upper().startswith("SUELTA_") or not os.path.isdir(os.path.join(informes, nombre)):
+                continue
+            c = carpeta_orden(informes, nombre)
+            if c:
+                res.append(c)
+    return sorted(res, key=lambda c: -c["fecha"])
+
+
 def resumen(envio: dict) -> str:
     c = (envio.get("respuesta") or {}).get("cuenta") or {}
     return (f"Listo: {envio.get('orden')} actualizada ({c.get('ok', 0)} funcionan, {c.get('falla', 0)} en falla, "

@@ -1,4 +1,4 @@
-# PRUEBAS v22.9 — recorrido de diagnóstico con evidencia automática
+# PRUEBAS v23.0 — recorrido de diagnóstico con evidencia automática
 
 `PRUEBAS.exe` guía al técnico por todas las pruebas de un equipo, **detecta sola** todo lo que se puede detectar
 y **toma una foto de la pantalla** como evidencia de cada prueba. Al terminar deja el checklist en HTML con las
@@ -84,6 +84,18 @@ nuevo. Cada envío queda anotado en `Informes\<orden>\pagina_registro.txt`.
 Si al iniciar no se escribe el PIN o no se elige la orden, el programa avisa antes de seguir sin la página. Una
 orden que quedó sin enlazar muestra en la revisión **ENLAZAR CON LA PÁGINA Y ENVIAR**: pide el PIN, busca la orden
 por su número, se elige entrada o salida y se envía.
+
+### Comprobar órdenes (lo que no se envió)
+
+En la pantalla principal, **COMPROBAR ÓRDENES** revisa todas las carpetas de `Informes` y muestra de cada una si ya
+está enviada, si quedó sin terminar (sin internet) o si se hizo sin la página. Las hechas sin la página se buscan
+por su número (la carpeta `2567` corresponde a `OS-2567`). **ENVIAR TODO LO PENDIENTE** lo manda todo; las que no
+aparecen se enlazan a mano, y las de ensayo se pueden **ocultar** (no se borran). La pantalla principal avisa
+cuántas órdenes hay sin enviar. Se envía el reporte guardado de cada carpeta, con el hardware del equipo que se
+probó, aunque se mande desde otro PC.
+
+Al elegir una orden en la página (p. ej. OS-2567), si ya hay una carpeta con sus pruebas hechas sin la página
+(`2567`), el programa ofrece usarla en vez de empezar de cero, y si ya están todas las pruebas, la envía.
 
 ## Actualizar (en cada USB o PC)
 

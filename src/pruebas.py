@@ -30,7 +30,7 @@ import pagina_ui
 import reporte
 import ventanas as win
 
-VERSION = "22.9"
+VERSION = "23.0"
 
 if "__compiled__" in globals():
     BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -578,9 +578,13 @@ class App:
         tk.Button(form, text="INICIAR  ▶", font=("Segoe UI", 15, "bold"), bg="#0b5ed7", fg="white",
                   relief="flat", padx=26, pady=6, cursor="hand2", command=self._iniciar).grid(
             row=1, column=2, rowspan=2, padx=18, pady=(0, 14), sticky="e")
-        tk.Button(form, text="PRUEBA SUELTA (elegir una, sin orden)", font=("Segoe UI", 10, "bold"),
-                  bg="#e3e6ea", relief="flat", padx=12, cursor="hand2", command=self._prueba_suelta).grid(
-            row=3, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
+        extras = tk.Frame(form, bg="white")
+        extras.grid(row=3, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 12))
+        tk.Button(extras, text="PRUEBA SUELTA (elegir una, sin orden)", font=("Segoe UI", 10, "bold"),
+                  bg="#e3e6ea", relief="flat", padx=12, cursor="hand2", command=self._prueba_suelta).pack(side="left")
+        tk.Button(extras, text="COMPROBAR ÓRDENES (enviar lo pendiente)", font=("Segoe UI", 10, "bold"),
+                  bg="#e8710a", fg="white", relief="flat", padx=12, cursor="hand2",
+                  command=self._comprobar_ordenes).pack(side="left", padx=10)
         form.grid_columnconfigure(2, weight=1)
         self.ent_orden.bind("<Return>", lambda e: self._iniciar())
         self.ent_orden.focus_set()
@@ -685,7 +689,27 @@ class App:
         else:
             txt = (f"{p.get('empresa') or 'Clave guardada'} · {p.get('pc', '')} · "
                    + ("desbloqueada" if self.clave_pagina else "se pedirá el PIN al iniciar"))
+            try:
+                sin_enviar = sum(1 for c in pagina.carpetas_guardadas(INFORMES) if c["situacion"] != "enviada")
+            except OSError:
+                sin_enviar = 0
+            if sin_enviar:
+                txt += f" · ⚠ {sin_enviar} orden{'es' if sin_enviar > 1 else ''} sin enviar (COMPROBAR ÓRDENES)"
         self.lbl_web.configure(text=txt)
+
+    def _comprobar_ordenes(self):
+        if self.trabajando:
+            return
+        if not self._web_configurada():
+            messagebox.showinfo("PRUEBAS", "La página no está configurada en este equipo: primero Página de "
+                                "órdenes → Configurar.", parent=self.root)
+            return
+        if not self.clave_pagina:
+            self.clave_pagina = pagina_ui.pedir_pin(self)
+            self._refrescar_web()
+            if not self.clave_pagina:
+                return
+        pagina_ui.ComprobarOrdenes(self, INFORMES)
 
     def _web_guardada(self):
         guardar_config(self.cfg)
@@ -805,7 +829,33 @@ class App:
                   "equipo": o.get("equipo", {})}
         nombre = re.sub(r"[^A-Za-z0-9_-]", "", (o.get("orden") or "").upper()) or "ORDEN"
         # entrada y salida son recorridos distintos: cada uno en su carpeta
-        self._arrancar(f"{nombre}_SALIDA" if tipo == "salida" else nombre, enlace)
+        carpeta = f"{nombre}_SALIDA" if tipo == "salida" else nombre
+        self._arrancar(self._carpeta_previa(carpeta, enlace) or carpeta, enlace)
+
+    def _carpeta_previa(self, carpeta: str, enlace: dict) -> str | None:
+        """
+        Pruebas hechas antes sin la página con otro nombre ('2567' para 'OS-2567'): se ofrece usar esa carpeta
+        para no repetir el recorrido.
+        """
+        if pagina.carpeta_orden(INFORMES, carpeta):
+            return None   # la carpeta de la página ya tiene pruebas: se sigue con esa
+        numero = pagina.numero_orden(carpeta)
+        if not numero:
+            return None
+        candidatas = [c for c in pagina.carpetas_guardadas(INFORMES)
+                      if c["nombre"] != carpeta and pagina.numero_orden(c["nombre"]) == numero
+                      and (not c["enlace"] or c["enlace"].get("id") == enlace["id"])
+                      and (pagina.es_salida(c["nombre"]) == pagina.es_salida(carpeta) or not c["enlace"])]
+        for c in candidatas:
+            total = f" de {c['total']}" if c["total"] else ""
+            fecha = datetime.datetime.fromtimestamp(c["fecha"]).strftime("%d/%m/%Y %H:%M") if c["fecha"] else ""
+            if messagebox.askyesno(
+                    "PRUEBAS", f"Ya hay pruebas de esta orden hechas sin la página en la carpeta «{c['nombre']}» "
+                    f"({c['hechas']}{total} pruebas, {fecha}).\n\n¿Usar esa carpeta y enlazarla con "
+                    f"{enlace.get('orden')} ({enlace.get('tipo')})? (No = carpeta nueva «{carpeta}»)",
+                    parent=self.root):
+                return c["nombre"]
+        return None
 
     def _reintentar_pendientes(self):
         """Envíos que quedaron sin confirmar (sin internet, programa cerrado): se reintentan con su mismo envio_id."""
@@ -820,7 +870,7 @@ class App:
         if clave:
             threading.Thread(target=hilo, daemon=True).start()
 
-    def _enviar_pagina(self, manual: bool = False):
+    def _enviar_pagina(self, manual: bool = False, guardado: bool = False):
         """Arma el envío (resultados + reporte PDF + fotos) y lo manda en segundo plano, con reintentos."""
         if manual and self.enlace and not self.clave_pagina and self._web_configurada():
             self.clave_pagina = pagina_ui.pedir_pin(self)
@@ -836,9 +886,13 @@ class App:
             return
         self.enviando = True
         datos = self._datos_reporte()
-        carpeta, orden, enlace, clave = self.carpeta, self.orden, dict(self.enlace), self.clave_pagina
-        limite = pagina.limite_archivos(self.cfg.get("pagina") or {})
-        pc = (self.cfg.get("pagina") or {}).get("pc") or "USB taller"
+        # el reporte que quedó al hacer las pruebas (hardware del equipo probado), si se envía después o desde otro PC
+        previo = pagina._leer_json(os.path.join(self.carpeta, "resultado.json"))
+        otro_pc = (previo.get("hardware") or {}).get("serial") != (self.hw or {}).get("serial")
+        if guardado or otro_pc:
+            if previo.get("pasos"):
+                datos = {**previo, "pasos": datos["pasos"]}   # los resultados, como están ahora
+        carpeta, orden, enlace = self.carpeta, self.orden, dict(self.enlace)
 
         def estado(txt):
             self.envio_estado = txt
@@ -846,50 +900,59 @@ class App:
 
         def hilo():
             try:
-                enviar()
+                self._enviar_datos(carpeta, orden, enlace, datos, estado)
             finally:
                 self.enviando = False
-
-        def enviar():
-            estado("Preparando el envío a la página (reporte PDF y fotos)...")
-            aida = bool(reporte.informe(carpeta, orden, "AIDA"))
-            resultados, origen = pagina.armar_resultados(datos["pasos"], enlace["lista"], aida)
-            if not resultados:
-                estado("Ninguna prueba coincide con la lista de la orden: no se envió nada.")
-                return
-            notas: list[str] = []
-            extra: dict = {}
-            archivos = pagina.armar_archivos(carpeta, orden, origen, datos, limite,
-                                             pagina.ya_subidos(carpeta, enlace["tipo"]), notas, extra)
-            envio = pagina.nuevo_envio(carpeta, enlace, enlace["tipo"], pc, VERSION, resultados, archivos)
-            envio.update(extra, notas=notas)
-            pagina.guardar_envio(carpeta, envio)
-            for espera in (0,) + pagina.REINTENTOS:
-                if espera:
-                    estado(f"Sin respuesta de la página: se reintenta en {espera // 60 or espera}"
-                           f"{' min' if espera >= 60 else ' s'}...")
-                    time.sleep(espera)
-                try:
-                    pagina.ejecutar_envio(clave, carpeta, envio, aviso=estado)
-                except pagina.ErrorPagina as e:
-                    if e.codigo == 401:
-                        self.clave_pagina = None
-                    if not e.reintentar:
-                        estado(e.para_tecnico())
-                        return
-                    continue
-                self._registro_envio(carpeta, envio)
-                txt = pagina.resumen(envio)
-                # lo que dice 'confirmar' (con las fotos ya subidas); el 'enviar' lo calcula ANTES de subirlas
-                conf = envio.get("confirmacion") or {}
-                faltan = conf["faltan_evidencia"] if conf.get("faltan_evidencia") is not None else \
-                    (envio.get("respuesta") or {}).get("faltan_evidencia")
-                if faltan:
-                    txt += " · ⚠ Falta foto en: " + ", ".join(faltan)
-                estado(txt)
-                return
-            estado("No se pudo enviar (sin internet). Queda guardado y se reintenta al volver a abrir PRUEBAS.")
         threading.Thread(target=hilo, daemon=True).start()
+
+    def _enviar_datos(self, carpeta: str, orden: str, enlace: dict, datos: dict, estado,
+                      reintentos: tuple = pagina.REINTENTOS) -> bool:
+        """
+        Arma y manda el envío de una carpeta (corre en un hilo). 'datos' es lo del reporte: el de la orden abierta
+        o el resultado.json guardado (con el hardware del equipo que se probó). Devuelve True si quedó confirmado.
+        """
+        clave = self.clave_pagina
+        limite = pagina.limite_archivos(self.cfg.get("pagina") or {})
+        pc = (self.cfg.get("pagina") or {}).get("pc") or "USB taller"
+        estado("Preparando el envío a la página (reporte PDF y fotos)...")
+        aida = bool(reporte.informe(carpeta, orden, "AIDA"))
+        resultados, origen = pagina.armar_resultados(datos["pasos"], enlace["lista"], aida)
+        if not resultados:
+            estado("Ninguna prueba coincide con la lista de la orden: no se envió nada.")
+            return False
+        notas: list[str] = []
+        extra: dict = {}
+        archivos = pagina.armar_archivos(carpeta, orden, origen, datos, limite,
+                                         pagina.ya_subidos(carpeta, enlace["tipo"]), notas, extra)
+        envio = pagina.nuevo_envio(carpeta, enlace, enlace["tipo"], pc, VERSION, resultados, archivos)
+        envio.update(extra, notas=notas)
+        pagina.guardar_envio(carpeta, envio)
+        for espera in (0,) + tuple(reintentos):
+            if espera:
+                estado(f"Sin respuesta de la página: se reintenta en {espera // 60 or espera}"
+                       f"{' min' if espera >= 60 else ' s'}...")
+                time.sleep(espera)
+            try:
+                pagina.ejecutar_envio(clave, carpeta, envio, aviso=estado)
+            except pagina.ErrorPagina as e:
+                if e.codigo == 401:
+                    self.clave_pagina = None
+                if not e.reintentar:
+                    estado(e.para_tecnico())
+                    return False
+                continue
+            self._registro_envio(carpeta, envio)
+            txt = pagina.resumen(envio)
+            # lo que dice 'confirmar' (con las fotos ya subidas); el 'enviar' lo calcula ANTES de subirlas
+            conf = envio.get("confirmacion") or {}
+            faltan = conf["faltan_evidencia"] if conf.get("faltan_evidencia") is not None else \
+                (envio.get("respuesta") or {}).get("faltan_evidencia")
+            if faltan:
+                txt += " · ⚠ Falta foto en: " + ", ".join(faltan)
+            estado(txt)
+            return True
+        estado("No se pudo enviar (sin internet). Queda guardado: usa COMPROBAR ÓRDENES cuando haya conexión.")
+        return False
 
     def _registro_envio(self, carpeta: str, envio: dict):
         """Lo que la página no tomó y por qué (se deja en la carpeta de la orden, sin la clave)."""
@@ -950,6 +1013,13 @@ class App:
                     self._lanzar_informes()   # el de batería (segundos) para el reporte; AIDA64 solo si no está
                     self._pantalla_revision()
                     self.lbl_estado.configure(text="Todas las pruebas están hechas")
+                    self._guardar_estado()   # queda guardado el enlace (p. ej. carpeta '2567' -> OS-2567)
+                    info = pagina.carpeta_orden(INFORMES, orden) or {}
+                    if self.enlace and info.get("situacion") != "enviada":
+                        # se hizo sin internet o sin enlazar: se envía ahora, con el reporte guardado de ese equipo
+                        if not info.get("tiene_datos"):
+                            self._generar_reporte(False)
+                        self._enviar_pagina(guardado=True)
                     return
         self._lanzar_informes()
         self._pantalla_revision(en_curso=True)

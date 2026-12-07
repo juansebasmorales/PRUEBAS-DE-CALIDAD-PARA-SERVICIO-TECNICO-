@@ -303,3 +303,288 @@ class ElegirOrden:
         self.top.grab_release()
         self.top.destroy()
         self.al_elegir(eleccion)
+
+
+# ------------------------------------------------------------------------------------------- comprobar órdenes
+class ComprobarOrdenes:
+    """
+    Revisa las carpetas de 'Informes': cuáles ya se enviaron, cuáles quedaron sin terminar (sin internet) y cuáles
+    se hicieron sin la página. Para estas busca su orden por el número ('2567' -> OS-2567) y lo manda todo.
+    """
+
+    COLUMNAS = (("carpeta", "Carpeta", 150), ("fecha", "Fecha", 115), ("pruebas", "Pruebas", 70),
+                ("situacion", "En la página", 150), ("orden", "Orden de la página", 150), ("detalle", "Detalle", 380))
+
+    def __init__(self, app, informes: str):
+        from tkinter import ttk
+        self.app, self.informes = app, informes
+        self.filas: dict[str, dict] = {}
+        self.ocupado = False
+        t = self.top = tk.Toplevel(app.root)
+        t.title("Comprobar órdenes")
+        t.configure(bg="white", padx=18, pady=14)
+        t.transient(app.root)
+        tk.Label(t, text="Órdenes guardadas en esta memoria", font=("Segoe UI", 13, "bold"), bg="white").pack(
+            anchor="w")
+        tk.Label(t, text="Las que no se han enviado (sin internet o hechas sin la página) se mandan con ENVIAR TODO "
+                         "LO PENDIENTE. Las hechas sin la página se buscan por su número.", font=("Segoe UI", 10),
+                 bg="white", fg="#555", wraplength=1000, justify="left").pack(anchor="w", pady=(2, 8))
+        caja = tk.Frame(t, bg="white")
+        caja.pack(fill="both", expand=True)
+        self.tabla = ttk.Treeview(caja, columns=[c for c, _t, _a in self.COLUMNAS], show="headings", height=16,
+                                  selectmode="browse")
+        for col, txt, ancho in self.COLUMNAS:
+            self.tabla.heading(col, text=txt)
+            self.tabla.column(col, width=ancho, stretch=(col == "detalle"), anchor="w")
+        for tag, color in (("enviada", "#d4edda"), ("pendiente", "#fff3cd"), ("error", "#f8d7da")):
+            self.tabla.tag_configure(tag, background=color)
+        barra = ttk.Scrollbar(caja, orient="vertical", command=self.tabla.yview)
+        self.tabla.configure(yscrollcommand=barra.set)
+        self.tabla.pack(side="left", fill="both", expand=True)
+        barra.pack(side="right", fill="y")
+        self.lbl = tk.Label(t, text="", font=("Segoe UI", 10, "bold"), bg="white", fg="#0b5ed7", anchor="w")
+        self.lbl.pack(fill="x", pady=(8, 0))
+        bot = tk.Frame(t, bg="white")
+        bot.pack(fill="x", pady=(10, 0))
+        self.btn_enviar = tk.Button(bot, text="ENVIAR TODO LO PENDIENTE", font=("Segoe UI", 11, "bold"),
+                                    relief="flat", bg="#1e8e3e", fg="white", padx=16, command=self._enviar_todo)
+        self.btn_enviar.pack(side="left")
+        tk.Button(bot, text="Enlazar la seleccionada a mano...", font=("Segoe UI", 10), relief="flat",
+                  bg="#e3e6ea", padx=10, command=self._enlazar_a_mano).pack(side="left", padx=8)
+        tk.Button(bot, text="Ocultar (no enviar nunca)", font=("Segoe UI", 10), relief="flat", bg="#e3e6ea",
+                  padx=10, command=self._ocultar).pack(side="left")
+        tk.Button(bot, text="Volver a revisar", font=("Segoe UI", 10), relief="flat", bg="#e3e6ea", padx=10,
+                  command=self._cargar).pack(side="left", padx=8)
+        tk.Button(bot, text="Cerrar", font=("Segoe UI", 10), relief="flat", bg="#e3e6ea", padx=14,
+                  command=t.destroy).pack(side="right")
+        self._cargar()
+
+    # ------------------------------------------------------------------ lista
+    def _vivo(self) -> bool:
+        try:
+            return bool(self.top.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _pintar(self, nombre: str):
+        if not self._vivo():
+            return
+        f = self.filas[nombre]
+        c = f["info"]
+        import datetime
+        fecha = datetime.datetime.fromtimestamp(c["fecha"]).strftime("%d/%m/%Y %H:%M") if c["fecha"] else ""
+        pruebas = f"{c['hechas']}/{c['total']}" if c["total"] else str(c["hechas"])
+        if c["enlace"]:
+            orden = f"{c['enlace'].get('orden', '')} ({c['enlace'].get('tipo', '')})"
+        elif f.get("propuesta"):
+            o, tipo = f["propuesta"]
+            orden = f"{o.get('orden', '')} ({tipo})"
+        else:
+            orden = f.get("buscando", "")
+        tag = "enviada" if c["situacion"] == "enviada" else ("error" if f.get("error") else "pendiente")
+        valores = (c["nombre"], fecha, pruebas, c["situacion"], orden, f.get("detalle", ""))
+        if self.tabla.exists(nombre):
+            self.tabla.item(nombre, values=valores, tags=(tag,))
+        else:
+            self.tabla.insert("", "end", iid=nombre, values=valores, tags=(tag,))
+
+    def _cargar(self):
+        if self.ocupado:
+            return
+        self.tabla.delete(*self.tabla.get_children())
+        self.filas = {c["nombre"]: {"info": c} for c in pagina.carpetas_guardadas(self.informes)}
+        sin_enlace = [n for n, f in self.filas.items() if not f["info"]["enlace"]]
+        for n, f in self.filas.items():
+            if f["info"]["situacion"] == "envío sin terminar":
+                f["detalle"] = "quedó sin terminar (sin internet): se reintenta con el mismo envío"
+            if not f["info"]["tiene_datos"] and f["info"]["situacion"] != "enviada":
+                f["detalle"] = "falta el reporte: abre la orden y pulsa GENERAR REPORTE"
+            if n in sin_enlace:
+                f["buscando"] = "buscando..." if pagina.numero_orden(n) else "sin número"
+            self._pintar(n)
+        pend = sum(1 for f in self.filas.values() if f["info"]["situacion"] != "enviada")
+        self.lbl.configure(text=f"{len(self.filas)} órdenes con pruebas · {pend} sin enviar" if self.filas else
+                           "No hay órdenes con pruebas en esta memoria.", fg="#0b5ed7")
+        if sin_enlace:
+            threading.Thread(target=self._buscar_ordenes, args=(sin_enlace,), daemon=True).start()
+
+    def _buscar_ordenes(self, nombres: list[str]):
+        """Las carpetas hechas sin la página: se busca su orden por el número."""
+        clave = self.app.clave_pagina
+        for n in nombres:
+            f = self.filas.get(n)
+            numero = pagina.numero_orden(n)
+            if not f or not numero:
+                continue
+            try:
+                res = [o for o in pagina.buscar(clave, texto=numero)
+                       if pagina.numero_orden(o.get("orden", "")) == numero]
+            except pagina.ErrorPagina as e:
+                f["buscando"], f["detalle"], f["error"] = "", e.para_tecnico(), True
+                self.app.ui_async(self._pintar, n)
+                if e.reintentar or e.codigo == 401:
+                    break   # sin internet o clave mala: no tiene caso seguir preguntando
+                continue
+            f["coincidencias"] = res
+            if len(res) == 1:
+                f["propuesta"] = (res[0], "salida" if pagina.es_salida(n) else "entrada")
+                f["detalle"] = "se enlaza por el número al enviar"
+            elif res:
+                f["buscando"], f["detalle"] = f"{len(res)} órdenes", "varias coinciden: enlázala a mano"
+            else:
+                f["buscando"], f["detalle"] = "no está", "no hay orden abierta con ese número: enlázala a mano"
+            self.app.ui_async(self._pintar, n)
+
+    # ------------------------------------------------------------------ enviar
+    def _por_enviar(self) -> list[str]:
+        return [n for n, f in self.filas.items() if f["info"]["situacion"] != "enviada" and f["info"]["tiene_datos"]
+                and (f["info"]["enlace"] or f.get("propuesta"))]
+
+    def _enviar_todo(self, solo: list[str] | None = None):
+        if self.ocupado or getattr(self.app, "enviando", False) or self.app.trabajando:
+            self.lbl.configure(text="Espera: ya hay un envío o un recorrido en curso.", fg="#d93025")
+            return
+        nombres = solo or self._por_enviar()
+        if not nombres:
+            self.lbl.configure(text="No hay nada que se pueda enviar ahora.", fg="#d93025")
+            return
+        nuevos = [f"   • {n}  →  {self.filas[n]['propuesta'][0].get('orden')} ({self.filas[n]['propuesta'][1]})"
+                  for n in nombres if not self.filas[n]["info"]["enlace"]]
+        texto = f"Se van a enviar {len(nombres)} orden(es) a la página."
+        if nuevos:
+            texto += "\n\nEstas carpetas se enlazan con la orden de la página por su número:\n" + "\n".join(nuevos)
+        if not messagebox.askyesno("Comprobar órdenes", texto + "\n\n¿Enviar?", parent=self.top):
+            return
+        self.ocupado = True
+        self.app.enviando = True
+        self.btn_enviar.configure(state="disabled")
+        threading.Thread(target=self._hilo_envio, args=(nombres,), daemon=True).start()
+
+    def _hilo_envio(self, nombres: list[str]):
+        bien = 0
+        try:
+            for k, n in enumerate(nombres, 1):
+                self.app.ui_async(lambda k=k: self.lbl.configure(
+                    text=f"Enviando {k} de {len(nombres)}: {n}...", fg="#0b5ed7") if self._vivo() else None)
+                if self._enviar_una(n):
+                    bien += 1
+                if self.app.clave_pagina is None:
+                    break   # la clave dejó de servir (401)
+        finally:
+            self.ocupado = False
+            self.app.enviando = False
+
+            def fin():
+                if self._vivo():
+                    self.btn_enviar.configure(state="normal")
+                    self.lbl.configure(text=f"Listo: {bien} de {len(nombres)} enviadas.",
+                                       fg="#1e8e3e" if bien == len(nombres) else "#d93025")
+            self.app.ui_async(fin)
+
+    def _enviar_una(self, n: str) -> bool:
+        f = self.filas[n]
+        c = f["info"]
+
+        def estado(txt):
+            f["detalle"] = txt
+            self.app.ui_async(self._pintar, n)
+
+        f["error"] = False
+        try:
+            if c["situacion"] == "envío sin terminar" and c["envio"].get("envio_id"):
+                # mismo envío (mismo envio_id): la página no duplica nada
+                envio = c["envio"]
+                pagina.ejecutar_envio(self.app.clave_pagina, c["carpeta"], envio, aviso=estado)
+                self.app._registro_envio(c["carpeta"], envio)
+                estado(pagina.resumen(envio))
+                ok = True
+            else:
+                enlace = c["enlace"]
+                if not enlace:
+                    o, tipo = f["propuesta"]
+                    enlace = {"id": o["id"], "orden": o.get("orden", ""), "lista": o.get("lista", []), "tipo": tipo,
+                              "equipo": o.get("equipo", {})}
+                    guardar_enlace(c["carpeta"], enlace)
+                datos = datos_guardados(c["carpeta"])
+                ok = self.app._enviar_datos(c["carpeta"], n, enlace, datos, estado, reintentos=())
+        except pagina.ErrorPagina as e:
+            if e.codigo == 401:
+                self.app.clave_pagina = None
+            estado(e.para_tecnico())
+            ok = False
+        except Exception as e:  # noqa: BLE001 - una carpeta dañada no detiene las demás
+            estado(f"No se pudo: {type(e).__name__}: {e}")
+            ok = False
+        nuevo = pagina.carpeta_orden(self.informes, n)
+        if nuevo:
+            f["info"] = nuevo
+        f["error"] = not ok
+        self.app.ui_async(self._pintar, n)
+        return ok
+
+    def _ocultar(self):
+        """Pruebas de ensayo o de antes de la página: dejan de salir aquí (la carpeta no se toca)."""
+        sel = self.tabla.selection()
+        if not sel or self.ocupado:
+            self.lbl.configure(text="Selecciona una orden de la lista.", fg="#d93025")
+            return
+        n = sel[0]
+        if not messagebox.askyesno("Comprobar órdenes", f"¿Ocultar «{n}»? No se enviará a la página ni volverá a "
+                                   "salir en esta lista. La carpeta y sus pruebas no se borran.", parent=self.top):
+            return
+        import json
+        import os
+        ruta = os.path.join(self.filas[n]["info"]["carpeta"], "estado.json")
+        estado = pagina._leer_json(ruta)
+        estado["no_enviar"] = True
+        with open(ruta, "w", encoding="utf-8") as fh:
+            json.dump(estado, fh, ensure_ascii=False, indent=1)
+        self.filas.pop(n, None)
+        self.tabla.delete(n)
+        self.app._refrescar_web()
+
+    def _enlazar_a_mano(self):
+        sel = self.tabla.selection()
+        if not sel or self.ocupado:
+            self.lbl.configure(text="Selecciona una orden de la lista.", fg="#d93025")
+            return
+        n = sel[0]
+        f = self.filas[n]
+        if f["info"]["situacion"] == "enviada":
+            self.lbl.configure(text=f"{n} ya está enviada.", fg="#d93025")
+            return
+        if f["info"]["enlace"]:
+            self._enviar_todo([n])
+            return
+
+        def elegida(eleccion):
+            if eleccion:
+                f["propuesta"] = eleccion
+                f["detalle"] = "enlazada a mano"
+                self._pintar(n)
+                self._enviar_todo([n])
+        ElegirOrden(self.app, f.get("coincidencias") or [], elegida,
+                    f"¿A qué orden de la página corresponde la carpeta «{n}»?")
+
+
+def guardar_enlace(carpeta: str, enlace: dict) -> None:
+    """Deja la carpeta enlazada con su orden (estado.json), sin tocar los resultados."""
+    import json
+    import os
+    ruta = os.path.join(carpeta, "estado.json")
+    estado = pagina._leer_json(ruta)
+    estado["enlace"] = enlace
+    with open(ruta, "w", encoding="utf-8") as fh:
+        json.dump(estado, fh, ensure_ascii=False, indent=1)
+
+
+def datos_guardados(carpeta: str) -> dict:
+    """El reporte guardado (resultado.json, con el hardware del equipo probado) con los resultados de estado.json."""
+    import os
+    datos = pagina._leer_json(os.path.join(carpeta, "resultado.json"))
+    resultados = (pagina._leer_json(os.path.join(carpeta, "estado.json")).get("resultados")) or {}
+    for p in datos.get("pasos") or []:
+        r = resultados.get(p.get("id")) or {}
+        if r.get("estado"):
+            p.update({k: r.get(k, p.get(k)) for k in ("estado", "detalle", "comentario", "fotos")})
+    return datos
