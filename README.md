@@ -1,4 +1,4 @@
-# PRUEBAS v22.8 — recorrido de diagnóstico con evidencia automática
+# PRUEBAS v22.9 — recorrido de diagnóstico con evidencia automática
 
 `PRUEBAS.exe` guía al técnico por todas las pruebas de un equipo, **detecta sola** todo lo que se puede detectar
 y **toma una foto de la pantalla** como evidencia de cada prueba. Al terminar deja el checklist en HTML con las
@@ -46,7 +46,9 @@ PRUEBAS\
 5. Al terminar queda la tabla de revisión: se puede cambiar cualquier estado, poner comentarios, **repetir una
    prueba** o seguir con las pendientes. El reporte se genera solo y con **GENERAR REPORTE** se vuelve a generar.
 
-Si se cierra a la mitad, al escribir la misma orden pregunta si continuar donde quedó.
+Si se cierra a la mitad, al escribir la misma orden dice **cuáles pruebas faltan** y pregunta si continuar solo
+con esas (HWMonitor y HD Tune solo se abren si su prueba sigue pendiente). Si ya están todas hechas, lo dice y abre
+la revisión sin correr nada.
 
 **PRUEBA SUELTA** (pantalla principal): sin orden ni página. Sale la lista de pruebas, se elige cualquiera y se
 pulsa **PROBAR ESTA** (o doble clic); se pueden correr las que se quiera, en cualquier orden. Queda en

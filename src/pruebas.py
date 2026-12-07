@@ -30,7 +30,7 @@ import pagina_ui
 import reporte
 import ventanas as win
 
-VERSION = "22.8"
+VERSION = "22.9"
 
 if "__compiled__" in globals():
     BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -921,19 +921,36 @@ class App:
         self.carpeta = os.path.join(INFORMES, orden)
         os.makedirs(os.path.join(self.carpeta, "fotos"), exist_ok=True)
         self.resultados = {}
-        estado_previo = os.path.join(self.carpeta, "estado.json")
-        if os.path.isfile(estado_previo):
-            if messagebox.askyesno("PRUEBAS", f"La orden {orden} ya tiene pruebas guardadas.\n\n"
-                                   "¿Continuar donde quedó? (No = empezar de cero)", parent=self.root):
-                try:
-                    with open(estado_previo, encoding="utf-8") as fh:
-                        previo = json.load(fh)
-                    self.resultados = previo.get("resultados", {})
-                    if self.enlace is None and previo.get("enlace"):
-                        self.enlace = previo["enlace"]  # la orden ya estaba enlazada con la página
-                except (OSError, ValueError):
-                    self.resultados = {}
         self.pasos = self._armar_pasos()
+        estado_previo = os.path.join(self.carpeta, "estado.json")
+        previo = {}
+        if os.path.isfile(estado_previo):
+            try:
+                with open(estado_previo, encoding="utf-8") as fh:
+                    previo = json.load(fh)
+            except (OSError, ValueError):
+                previo = {}
+        guardados = previo.get("resultados") or {}
+        if any((r or {}).get("estado") for r in guardados.values()):
+            # se cuentan de verdad las que faltan, con la lista de pruebas de ahora
+            faltan = [p.nombre for p in self.pasos if p.en_reporte and not (guardados.get(p.id) or {}).get("estado")]
+            if faltan:
+                lista = "\n".join(f"   • {n}" for n in faltan[:12]) + ("\n   ..." if len(faltan) > 12 else "")
+                pregunta = (f"La orden {orden} ya tiene pruebas guardadas. Le falta{'n' if len(faltan) > 1 else ''} "
+                            f"{len(faltan)}:\n\n{lista}\n\n¿Continuar solo con esa{'s' if len(faltan) > 1 else ''}? "
+                            "(No = empezar de cero)")
+            else:
+                pregunta = (f"La orden {orden} ya tiene TODAS las pruebas hechas.\n\n¿Abrir la revisión con lo que "
+                            "ya está? (No = empezar de cero)")
+            if messagebox.askyesno("PRUEBAS", pregunta, parent=self.root):
+                self.resultados = guardados
+                if self.enlace is None and previo.get("enlace"):
+                    self.enlace = previo["enlace"]  # la orden ya estaba enlazada con la página
+                if not faltan:   # nada por hacer: directo a la revisión, sin abrir herramientas
+                    self._lanzar_informes()   # el de batería (segundos) para el reporte; AIDA64 solo si no está
+                    self._pantalla_revision()
+                    self.lbl_estado.configure(text="Todas las pruebas están hechas")
+                    return
         self._lanzar_informes()
         self._pantalla_revision(en_curso=True)
         self.root.iconify()
@@ -1061,6 +1078,8 @@ class App:
                 break
             if not solo and paso.en_reporte and self.resultados.get(paso.id, {}).get("estado"):
                 continue  # ya hecho (continuar orden)
+            if not solo and not paso.en_reporte and self._ya_hecho_lo_que_prepara(paso):
+                continue  # HWMonitor / HD Tune de fondo: solo si su prueba sigue pendiente
             self.ui_async(self._marcar_actual, paso.id)
             self._ejecutar(paso)
         for hwnds in self.largas.values():
@@ -1070,6 +1089,14 @@ class App:
         self.ui(self._generar_reporte, False)
         if not solo and self.enlace:
             self.ui(self._enviar_pagina)  # sola al terminar el recorrido
+
+    def _pendientes(self) -> list[Paso]:
+        return [p for p in self.pasos if p.en_reporte and not (self.resultados.get(p.id) or {}).get("estado")]
+
+    def _ya_hecho_lo_que_prepara(self, paso: Paso) -> bool:
+        """Un paso de fondo o de preparación sobra si todas las pruebas que lo usan ya tienen resultado."""
+        usan = [p for p in self.pasos if p.ref == paso.id]
+        return bool(usan) and all((self.resultados.get(p.id) or {}).get("estado") for p in usan)
 
     def _titulo(self, paso: Paso) -> str:
         visibles = [p for p in self.pasos if p.en_reporte]
@@ -1754,6 +1781,9 @@ class App:
 
     def _continuar(self):
         if self.trabajando:
+            return
+        if not self._pendientes():
+            messagebox.showinfo("PRUEBAS", "No hay pruebas pendientes: todas tienen resultado.", parent=self.root)
             return
         self._botones_revision(True)
         self.root.iconify()
