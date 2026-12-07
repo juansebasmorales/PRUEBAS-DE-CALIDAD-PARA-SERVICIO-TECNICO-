@@ -397,7 +397,8 @@ def armar_archivos(carpeta: str, orden: str, origen: dict, datos: dict, limite: 
             continue
         destino = os.path.join(salida, nombre_pdf)
         try:
-            pdf_simple.informe_pdf(f"{titulo} - {orden}", tapar_claves(_leer_html(html)), destino)
+            armar = pdf_simple.aida_pdf if sufijo == "AIDA" else pdf_simple.informe_pdf
+            armar(f"{titulo} - {orden}", tapar_claves(_leer_html(html)), destino)
         except Exception as exc:  # noqa: BLE001
             notas.append(f"{nombre_pdf}: {type(exc).__name__}: {exc}")
             continue

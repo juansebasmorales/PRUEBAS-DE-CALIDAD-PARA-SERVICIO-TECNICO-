@@ -1,4 +1,4 @@
-# PRUEBAS v22.6 — recorrido de diagnóstico con evidencia automática
+# PRUEBAS v22.7 — recorrido de diagnóstico con evidencia automática
 
 `PRUEBAS.exe` guía al técnico por todas las pruebas de un equipo, **detecta sola** todo lo que se puede detectar
 y **toma una foto de la pantalla** como evidencia de cada prueba. Al terminar deja el checklist en HTML con las
@@ -73,7 +73,8 @@ ingreso, y un buscador por número, nombre, marca, modelo, serie o QR del compro
 **entrada** o de **salida**. Al terminar el recorrido se envían solos los resultados, el **reporte del checklist
 en PDF (sin fotos)**, **todas las fotos** en su prueba (primero las de las fallas; la página acepta 60 archivos por
 envío y el programa lee ese límite) y los informes de batería (p12) y AIDA64 (p17) en PDF, con las claves de
-producto tapadas. Los PDF los arma el propio programa (no depende de Edge). Un reenvío no repite las fotos que la
+producto tapadas. El de AIDA64 lleva solo las secciones de hardware (nada de usuarios, programas, historial ni
+red del cliente), una hoja de resumen del equipo, índice con enlaces, marcadores y los datos en columnas. Los PDF los arma el propio programa (no depende de Edge). Un reenvío no repite las fotos que la
 página ya tiene (`pagina_subidos.json`), y lo que no se pudo mandar queda anotado en `pagina_registro.txt`. Si no hay internet queda en cola y se
 reintenta con el mismo envío (no duplica). En la revisión está el botón **ENVIAR A LA PÁGINA** para mandarlo de
 nuevo. Cada envío queda anotado en `Informes\<orden>\pagina_registro.txt`.
