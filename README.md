@@ -1,4 +1,4 @@
-# PRUEBAS v22.7 — recorrido de diagnóstico con evidencia automática
+# PRUEBAS v22.8 — recorrido de diagnóstico con evidencia automática
 
 `PRUEBAS.exe` guía al técnico por todas las pruebas de un equipo, **detecta sola** todo lo que se puede detectar
 y **toma una foto de la pantalla** como evidencia de cada prueba. Al terminar deja el checklist en HTML con las
@@ -78,6 +78,10 @@ red del cliente), una hoja de resumen del equipo, índice con enlaces, marcadore
 página ya tiene (`pagina_subidos.json`), y lo que no se pudo mandar queda anotado en `pagina_registro.txt`. Si no hay internet queda en cola y se
 reintenta con el mismo envío (no duplica). En la revisión está el botón **ENVIAR A LA PÁGINA** para mandarlo de
 nuevo. Cada envío queda anotado en `Informes\<orden>\pagina_registro.txt`.
+
+Si al iniciar no se escribe el PIN o no se elige la orden, el programa avisa antes de seguir sin la página. Una
+orden que quedó sin enlazar muestra en la revisión **ENLAZAR CON LA PÁGINA Y ENVIAR**: pide el PIN, busca la orden
+por su número, se elige entrada o salida y se envía.
 
 ## Actualizar (en cada USB o PC)
 

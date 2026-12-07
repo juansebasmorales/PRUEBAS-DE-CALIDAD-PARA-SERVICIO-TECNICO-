@@ -30,7 +30,7 @@ import pagina_ui
 import reporte
 import ventanas as win
 
-VERSION = "22.7"
+VERSION = "22.8"
 
 if "__compiled__" in globals():
     BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -709,11 +709,54 @@ class App:
             if self.clave_pagina:
                 self._buscar_orden(escrito)
                 return
+            if not self._seguir_sin_pagina("No se escribió el PIN del taller."):
+                return
         orden = re.sub(r"[^A-Za-z0-9_-]", "", escrito.upper())
         if not orden:
             messagebox.showwarning("PRUEBAS", "Escribe el número de orden (ej: E123).", parent=self.root)
             return
         self._arrancar(orden, None)
+
+    def _seguir_sin_pagina(self, motivo: str) -> bool:
+        return messagebox.askyesno(
+            "PRUEBAS", f"{motivo}\n\nSi sigues, esta orden NO queda enlazada con la página y los resultados y las "
+            "fotos no se envían solos. (Después se puede enlazar con el botón ENLAZAR CON LA PÁGINA de la "
+            "revisión.)\n\n¿Seguir sin la página?", icon="warning", parent=self.root)
+
+    def _enlazar_despues(self):
+        """Orden hecha sin la página (sin PIN, ventana cerrada...): se elige su orden ahora y se envía."""
+        if self.trabajando or getattr(self, "enviando", False):
+            return
+        if not self.clave_pagina:
+            self.clave_pagina = pagina_ui.pedir_pin(self)
+            if not self.clave_pagina:
+                return
+            self._reintentar_pendientes()
+        escrito = re.sub(r"_SALIDA$", "", self.orden)
+        self.lbl_envio.configure(text=f"Página: buscando la orden {escrito}...")
+
+        def hilo():
+            try:
+                res, msg = pagina.buscar(self.clave_pagina, texto=escrito), ""
+                msg = f"Elige la orden de la página para {self.orden} y si son pruebas de entrada o de salida:"
+            except pagina.ErrorPagina as e:
+                res, msg = [], e.para_tecnico()
+                if e.codigo == 401:
+                    self.clave_pagina = None
+            self.ui_async(lambda: pagina_ui.ElegirOrden(self, res, self._enlazada_despues, msg))
+        threading.Thread(target=hilo, daemon=True).start()
+
+    def _enlazada_despues(self, eleccion):
+        if not eleccion:
+            self._mostrar_envio()
+            return
+        o, tipo = eleccion
+        self.enlace = {"id": o["id"], "orden": o.get("orden", ""), "lista": o.get("lista", []), "tipo": tipo,
+                       "equipo": o.get("equipo", {})}
+        self.envio_estado = f"enlazada con {self.enlace['orden']} ({tipo})"
+        self._guardar_estado()
+        self._botones_revision(False)
+        self._enviar_pagina(manual=True)
 
     def _buscar_orden(self, escrito: str):
         """Busca la orden en la página: por lo escrito (número o QR) o, si no se escribió nada, por la serie."""
@@ -747,7 +790,9 @@ class App:
         threading.Thread(target=hilo, daemon=True).start()
 
     def _orden_elegida(self, eleccion, escrito: str):
-        if not eleccion:  # 'Seguir sin la página'
+        if not eleccion:  # 'Seguir sin la página' o se cerró la ventana
+            if not self._seguir_sin_pagina("No se eligió ninguna orden de la página."):
+                return
             orden = re.sub(r"[^A-Za-z0-9_-]", "", escrito.upper())
             if not orden:
                 messagebox.showinfo("PRUEBAS", "Sin la página hace falta escribir el número de orden.",
@@ -1603,6 +1648,19 @@ class App:
                 tk.Button(self.fila_reportes, text="ENVIAR A LA PÁGINA", font=("Segoe UI", 10, "bold"),
                           relief="flat", bg="#1e8e3e", fg="white", padx=12,
                           command=lambda: self._enviar_pagina(manual=True)).pack(side="right")
+            elif not getattr(self, "suelta", False) and self._web_configurada():
+                tk.Button(self.fila_reportes, text="ENLAZAR CON LA PÁGINA Y ENVIAR", font=("Segoe UI", 10, "bold"),
+                          relief="flat", bg="#e8710a", fg="white", padx=12,
+                          command=self._enlazar_despues).pack(side="right")
+                if not self.envio_estado:
+                    self.envio_estado = ("esta orden NO está enlazada (no se escribió el PIN o no se eligió la "
+                                         "orden): no se envió nada. Usa ENLAZAR CON LA PÁGINA Y ENVIAR.")
+                    self._mostrar_envio()
+            elif not getattr(self, "suelta", False) and not self._web_configurada():
+                if not self.envio_estado:
+                    self.envio_estado = ("no está configurada en este equipo (Página de órdenes → Configurar en la "
+                                         "pantalla principal): no se envió nada.")
+                    self._mostrar_envio()
         if en_curso:
             tk.Button(self.botonera, text="Detener recorrido", font=("Segoe UI", 10), relief="flat", bg="#e3e6ea",
                       padx=10, command=lambda: self.decidir("TERMINAR")).pack(side="left")
