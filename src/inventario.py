@@ -2,12 +2,12 @@
 Levantamiento de equipos de una empresa con póliza: qué se detecta, cómo se califica, dónde se guarda, los reportes y
 el envío a la página. Sin ventanas (la ventana está en levantamiento.py).
 
-    Levantamientos\\<Empresa>\\empresa.json           nombre y enlace con el cliente de la página
+    Levantamientos\\<Empresa>\\empresa.json           nombre y orden de la visita
     Levantamientos\\<Empresa>\\equipos\\<clave>.json    la ficha de cada equipo (se actualiza si se vuelve a levantar)
     Levantamientos\\<Empresa>\\fichas\\<clave>.pdf      la misma ficha para imprimir
     Levantamientos\\<Empresa>\\Reporte <Empresa>.pdf  e  Inventario <Empresa>.csv
 
-No se guardan ni se mandan: claves de Windows u Office, usuarios, correos, IP, archivos ni capturas de pantalla.
+No se guardan ni se mandan: claves de Windows u Office, usuarios (solo el nombre que quede en "responsable"), correos, IP, archivos ni capturas de pantalla.
 """
 
 from __future__ import annotations
@@ -74,6 +74,30 @@ $txt={ param($a) (-join ($a | ? { $_ } | % { [char]$_ })).Trim() }
 $r.monitores=@(Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorID | % { [ordered]@{marca=(& $txt $_.ManufacturerName); modelo=(& $txt $_.UserFriendlyName); serie=(& $txt $_.SerialNumberID); ano=[int]$_.YearOfManufacture} })
 $r.impresoras=@(Get-CimInstance Win32_Printer | ? { $_.PortName -notmatch '^(PORTPROMPT|nul|SHRFAX|FILE|XPSPort|Microsoft)' -and "$($_.Name) $($_.DriverName)" -notmatch 'PDF|XPS|OneNote|Fax|AnyDesk|Send To' } | % { "$($_.DriverName)" } | select -Unique)
 $r | ConvertTo-Json -Depth 4 -Compress
+"""
+
+# lo que el PC sepa de la ficha. Aparte y con su propio límite: en un dominio sin conexión puede demorarse
+_PS_FICHA = r"""
+$ErrorActionPreference='SilentlyContinue'
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$r=[ordered]@{}
+$cs=Get-CimInstance Win32_ComputerSystem
+$r.etiqueta="$(@(Get-CimInstance Win32_SystemEnclosure)[0].SMBIOSAssetTag)"
+$r.descripcion="$((Get-CimInstance Win32_OperatingSystem).Description)"
+$dom,$usu="$($cs.UserName)" -split '\\',2
+$r.usuario="$usu"
+if($usu){ $r.nombre="$(([adsi]"WinNT://$dom/$usu,user").FullName)" }
+if($cs.PartOfDomain){
+ $r.sitio="$((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters').DynamicSiteName)".Trim([char]0)
+ if($usu -and $dom -ne $env:COMPUTERNAME){
+  $b=[adsisearcher]"(&(objectCategory=person)(sAMAccountName=$usu))"; $b.ClientTimeout=[TimeSpan]::FromSeconds(5)
+  'displayname','department','physicaldeliveryofficename','title' | % { [void]$b.PropertiesToLoad.Add($_) }
+  $u=$b.FindOne()
+  if($u){ $r.nombre="$($u.Properties['displayname'])"; $r.area="$($u.Properties['department'])"
+          $r.oficina="$($u.Properties['physicaldeliveryofficename'])"; $r.cargo="$($u.Properties['title'])" }
+ }
+}
+$r | ConvertTo-Json -Compress
 """
 
 
@@ -171,6 +195,34 @@ def detectar_equipo(discos_exe: str, aviso=lambda txt: None) -> dict:
         "controladores_error": [str(d.get("nombre", "")) for d in hw["dispositivos_error"]
                                 if d.get("codigo") not in (22, 45)],   # 22: desactivado a propósito, 45: desconectado
     }
+
+
+_ETIQUETA_VACIA = re.compile(r"(?i)no\s*asset|asset[\s-]*(tag|no|number|\d)|not?\s*(available|specified|applicable)|n/?a$|none|default|"
+                             r"to be filled|chassis|unknown|invalid|system|(?P<c>.)(?P=c)*$|0?123456789")
+_USUARIO_GENERICO = re.compile(r"(?i)(usuario?s?|users?|admin\w*|equipos?|pc|laptop|desktop|clientes?|invitado|guest|owner|propietario|"
+                               r"windows|microsoft|hp|dell|lenovo|asus|acer|soporte|sistemas|test|prueba|default\w*|cuenta.*)"
+                               r"[\s._-]*\d*$")
+
+
+def ordenar_ficha(x: dict) -> dict:
+    """Los campos de la ficha que el PC sabe, sin los rellenos de fábrica ni los usuarios genéricos."""
+    x = {k: re.sub(r"\s+", " ", str(v or "")).strip()[:80] for k, v in x.items()}
+    nombre = x.get("nombre") or ""
+    if "@" in nombre or nombre.lower() == x.get("usuario", "").lower() and " " not in nombre or _USUARIO_GENERICO.match(nombre):
+        nombre = ""     # solo sirve el nombre de la persona: ni el correo ni el usuario de Windows
+    etiqueta = x.get("etiqueta") or ""
+    sitio = x.get("sitio") or ""
+    f = {"codigo": "" if len(etiqueta) < 3 or _ETIQUETA_VACIA.match(etiqueta) else etiqueta,
+         "sede": x.get("oficina") or ("" if re.search(r"(?i)default|predeterminad", sitio) else sitio),
+         "area": x.get("area") or "", "responsable": nombre or x.get("cargo") or "", "observaciones": x.get("descripcion") or ""}
+    return {k: v for k, v in f.items() if v}
+
+
+def ficha_del_pc() -> dict:
+    try:
+        return ordenar_ficha(json.loads(detectar.powershell(_PS_FICHA, 25) or "{}"))
+    except (ValueError, AttributeError):
+        return {}
 
 
 # ------------------------------------------------------------------------------------------- calificación
@@ -272,17 +324,38 @@ class Empresa:
         self.datos = _leer(os.path.join(self.carpeta, "empresa.json"))
 
     @property
-    def enlace(self) -> dict | None:
-        """El cliente de la página: {id, nombre, ...}"""
-        return self.datos.get("enlace")
+    def orden(self) -> dict:
+        """La orden de la visita: {orden: 'OD-0012', id: el de la página o None si se escribió sin internet}"""
+        return self.datos.get("orden") or {}
 
-    def enlazar(self, cliente: dict) -> None:
-        cambia = (self.enlace or {}).get("id") != cliente["id"]
-        self.datos.update(nombre=self.nombre, enlace=cliente)
+    def fijar_orden(self, numero: str, id_pagina: str | None = None) -> None:
+        """La orden para lo que se guarde de aquí en adelante."""
+        numero = numero_escrito(numero)
+        if id_pagina is None and numero == self.orden.get("orden"):
+            return   # es la misma: conserva el enlace
+        self.datos.update(nombre=self.nombre, orden={"orden": numero, "id": id_pagina})
+
+    def enlazar(self, numero: str, id_pagina: str) -> None:
+        """Orden elegida en la página: la toman también los equipos sin orden, o que la página no aceptó en la suya."""
+        self.fijar_orden(numero, id_pagina)
         _escribir(os.path.join(self.carpeta, "empresa.json"), self.datos)
-        if cambia:   # lo que se hubiera mandado a otro cliente se vuelve a mandar a este
-            for f in self.fichas():
-                f["envio"] = nuevo_envio()
+        for f in self.pendientes():
+            if not (f.get("orden") or {}).get("id") or f["envio"].get("error"):
+                f["orden"], f["envio"] = self.orden, nuevo_envio()
+                self._guardar_ficha(f)
+
+    @property
+    def cliente(self) -> dict:
+        """La empresa en la página, para agregar equipos sin orden: {id}. Si hay orden, manda la orden."""
+        return self.datos.get("cliente") or {}
+
+    def enlazar_cliente(self, id_pagina: str) -> None:
+        """Empresa elegida en la página: los equipos van directo a ella, sin orden."""
+        self.datos.update(nombre=self.nombre, cliente={"id": id_pagina}, orden={})
+        _escribir(os.path.join(self.carpeta, "empresa.json"), self.datos)
+        for f in self.pendientes():
+            if not (f.get("orden") or {}).get("id") or f["envio"].get("error"):
+                f["orden"], f["cliente"], f["envio"] = {}, self.cliente, nuevo_envio()
                 self._guardar_ficha(f)
 
     def fichas(self) -> list[dict]:
@@ -327,7 +400,9 @@ class Empresa:
         estado, hallazgos = evaluar(eq, revision, ficha.get("estado_fisico", ""), umbral)
         f = {"clave": clave, "fecha": time.strftime("%Y-%m-%d %H:%M:%S"), "tecnico": tecnico, "version": version,
              "equipo": eq, "ficha": {k: str(ficha.get(k) or "").strip() for k, _n in FICHA}, "revision": revision,
-             "calificacion": estado, "hallazgos": hallazgos, "envio": nuevo_envio()}
+             "calificacion": estado, "hallazgos": hallazgos, "orden": dict(self.orden), "cliente": dict(self.cliente),
+             "envio": nuevo_envio()}
+        _escribir(os.path.join(self.carpeta, "empresa.json"), {**self.datos, "nombre": self.nombre})
         self._guardar_ficha(f)
         ficha_pdf(self.nombre, f, os.path.join(self.carpeta, "fichas", clave + ".pdf"))
         return f
@@ -397,7 +472,8 @@ def ficha_pdf(empresa: str, f: dict, ruta: str) -> str:
     os.makedirs(os.path.dirname(ruta), exist_ok=True)
     doc = pdf_simple.Documento()
     doc.escribir(f"FICHA DE EQUIPO - {empresa}", 14, True, "azul")
-    doc.escribir(f"Levantamiento: {f['fecha'][:16]}    Técnico: {f['tecnico'] or '-'}    Ficha: {f['clave']}", 8, color="gris")
+    doc.escribir(f"Levantamiento: {f['fecha'][:16]}    Técnico: {f['tecnico'] or '-'}    Ficha: {f['clave']}"
+                 + (f"    Orden: {f['orden']['orden']}" if (f.get("orden") or {}).get("orden") else ""), 8, color="gris")
     doc.espacio(8)
     doc.escribir(f"{nombre_equipo(f)}: {f['calificacion'].upper()}", 12, True, _COLOR[f["calificacion"]])
     doc.espacio(8)
@@ -534,7 +610,7 @@ def inventario_csv(fichas: list[dict], ruta: str) -> str:
         w = csv.writer(fh, delimiter=";")
         w.writerow(["Código", "Tipo", "Marca", "Modelo", "Serie", "Sede", "Área", "Responsable o puesto", "Nombre en la red",
                     "Procesador", "RAM (GB)", "Discos", "Batería (%)", "Windows", "Licencia de Windows", "Office", "Antivirus",
-                    "Monitores", "Impresoras", "Estado físico", "Calificación", "Hallazgos", "Observaciones", "Técnico", "Fecha"])
+                    "Monitores", "Impresoras", "Estado físico", "Calificación", "Hallazgos", "Observaciones", "Técnico", "Fecha", "Orden"])
         for f in fichas:
             e, x = f["equipo"], f["ficha"]
             w.writerow([celda(v) for v in (
@@ -544,7 +620,8 @@ def inventario_csv(fichas: list[dict], ruta: str) -> str:
                 e["windows"]["licencia"], e["office"]["texto"], ", ".join(a["nombre"] for a in e["seguridad"]["antivirus"]),
                 " | ".join(f"{m.get('marca', '')} {m.get('modelo', '')} {m.get('serie', '')}".strip() for m in e["monitores"]),
                 " | ".join(e["impresoras"]), x.get("estado_fisico"), f["calificacion"],
-                " | ".join(h["texto"] for h in f["hallazgos"]), x.get("observaciones"), f["tecnico"], f["fecha"][:10])])
+                " | ".join(h["texto"] for h in f["hallazgos"]), x.get("observaciones"), f["tecnico"], f["fecha"][:10],
+                (f.get("orden") or {}).get("orden"))])
     return ruta
 
 
@@ -555,21 +632,73 @@ def error_texto(e: pagina.ErrorPagina) -> str:
     return e.para_tecnico()
 
 
+def ordenes(clave: str, texto: str = "") -> list[dict]:
+    """Órdenes abiertas de la página; si se escribió un número que no sale en la lista, se busca directo."""
+    res = pagina.listar(clave, texto=texto, limite=100)
+    if not res and re.search(r"\d", texto):
+        res = pagina.buscar(clave, texto=texto)
+    return res
+
+
 def clientes(clave: str, texto: str = "") -> list[dict]:
-    """Empresas con póliza en la página: [{id, nombre, poliza, equipos, sedes}]."""
+    """Empresas con póliza que tiene la página."""
     return pagina.llamar(clave, "poliza_clientes", texto=texto.strip()).get("clientes", [])
 
 
+def con_destino(f: dict) -> bool:
+    return bool((f.get("orden") or {}).get("orden") or (f.get("cliente") or {}).get("id"))
+
+
+def numero_escrito(t: str) -> str:
+    """'od 12' -> 'OD-0012', como la muestra la página."""
+    t = limpio(t).upper()
+    m = re.fullmatch(r"([A-Z]+)[\s-]*(\d+)", t)
+    return f"{m[1]}-{int(m[2]):04}" if m else t
+
+
+def misma_orden(escrita: str, de_la_pagina: str) -> bool:
+    """'12', 'OD12' y 'od-0012' son la OD-0012; 'OS-12' no."""
+    def partes(t):
+        return re.sub(r"[^A-Z]", "", t.upper()), pagina.numero_orden(t)
+    (a, n), (b, m) = partes(escrita), partes(de_la_pagina)
+    return bool(n) and n == m and (not a or a == b)
+
+
+def resolver_ordenes(clave: str, emp: Empresa) -> None:
+    """Busca en la página las órdenes que se escribieron a mano (sin internet) y las enlaza."""
+    vistas: dict[str, dict] = {}
+    for f in emp.pendientes():
+        o = f.get("orden") or {}
+        if o.get("id") or not o.get("orden"):
+            continue
+        num = o["orden"]
+        if num not in vistas:
+            iguales = []
+            for texto in dict.fromkeys((num, pagina.numero_orden(num))):   # como se escribió y solo el número
+                if texto and not iguales:
+                    iguales = [x for x in pagina.buscar(clave, texto=texto) if misma_orden(num, x.get("orden", ""))]
+            if len(iguales) != 1:
+                raise ValueError(f"No se encontró la orden {num} en la página: usa «Elegir orden»")
+            vistas[num] = {"orden": iguales[0]["orden"], "id": iguales[0]["id"]}
+        f["orden"] = vistas[num]
+        emp._guardar_ficha(f)
+    if emp.orden.get("orden") in vistas:
+        emp.datos["orden"] = vistas[emp.orden["orden"]]
+        _escribir(os.path.join(emp.carpeta, "empresa.json"), emp.datos)
+
+
 def enviar(clave: str, emp: Empresa, f: dict, pc: str) -> dict:
-    """Manda un equipo con su ficha en PDF. Reintentar usa el mismo envio_id: la página no lo repite."""
-    if not emp.enlace:
-        raise ValueError("Primero enlaza esta empresa con su cliente en la página")
+    """Manda un equipo a su orden (o directo a la empresa), con su ficha en PDF. Reintentar usa el mismo envio_id: la página no lo repite."""
+    orden = f.get("orden") or {}
+    if not orden.get("id") and (orden.get("orden") or not con_destino(f)):
+        raise ValueError("Primero elige la orden de la visita o la empresa en la página")
+    destino = {"orden_id": orden["id"]} if orden.get("id") else {"cliente_id": f["cliente"]["id"]}
     pdf = os.path.join(emp.carpeta, "fichas", f["clave"] + ".pdf")
     if not os.path.isfile(pdf):
         ficha_pdf(emp.nombre, f, pdf)
     archivo = {"nombre": f"ficha-{f['clave']}.pdf", "tipo": "application/pdf", "tam": os.path.getsize(pdf)}
     try:
-        r = pagina.llamar(clave, "poliza_equipo", cliente_id=emp.enlace["id"], envio_id=f["envio"]["id"], pc=pc,
+        r = pagina.llamar(clave, "poliza_equipo", **destino, empresa=emp.nombre, envio_id=f["envio"]["id"], pc=pc,
                           programa=PROGRAMA, version=f["version"], fecha=f["fecha"], tecnico=f["tecnico"],
                           equipo=f["equipo"], ficha=f["ficha"], revision=f["revision"], calificacion=f["calificacion"],
                           hallazgos=f["hallazgos"], archivos=[archivo])

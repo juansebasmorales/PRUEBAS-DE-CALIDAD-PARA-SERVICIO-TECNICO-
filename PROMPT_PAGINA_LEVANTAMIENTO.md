@@ -4,17 +4,19 @@ Copia todo lo que sigue y pégalo en el chat de la página.
 
 ---
 
-Vamos a empezar a manejar **empresas con póliza de mantenimiento** y necesito que cada empresa quede en la página con **sus equipos**. El levantamiento lo hace un programa nuevo, `LEVANTAMIENTO.exe`, hermano de PRUEBAS: va en la misma memoria USB y usa la misma conexión que ya hicimos (misma URL `…/pagos/taller/api/pruebas`, misma clave `tp_`, `v: 1`, subida por URL firmada y confirmación).
+Vamos a empezar a manejar **empresas con póliza de mantenimiento** y necesito que cada empresa quede en la página con **sus equipos**, levantados **desde una orden** (ya creamos la orden de tipo OD para esto). El levantamiento lo hace un programa nuevo, `LEVANTAMIENTO.exe`, hermano de PRUEBAS: va en la misma memoria USB y usa la misma conexión que ya hicimos (misma URL `…/pagos/taller/api/pruebas`, misma clave `tp_`, `v: 1`, subida por URL firmada y confirmación).
 
 **Antes de programar, revisa cómo está hecha hoy la página** (clientes, equipos, órdenes, permisos y la API de PRUEBAS). Si ya existe una tabla de clientes o de equipos, úsala; no dupliques. Si algo de este contrato no encaja, dímelo antes de inventar otra forma, porque el programa ya está hecho así y habría que ajustar los dos.
 
+Hay **dos formas de agregar equipos y necesito las dos**: por la orden de la visita (lo normal) y directo a la empresa, sin orden.
+
 ## Cómo se trabaja
 
-1. En la página, el administrador crea la empresa cliente (o marca un cliente que ya existe) y le pone su póliza.
+1. En la página, el administrador crea la empresa cliente (o marca un cliente que ya existe) y le pone su póliza. Luego crea **una sola orden OD para la visita**, a nombre de esa empresa.
 2. El técnico va a la empresa, conecta la memoria en cada equipo y abre `LEVANTAMIENTO.exe`. El programa detecta solo el hardware, los discos, la batería, Windows, el antivirus, los programas instalados y las licencias.
-3. El técnico elige la empresa y completa: código de inventario, sede, área, responsable o puesto, estado físico y una revisión rápida.
-4. Al guardar, el programa manda el equipo a la página. Si no hay internet, queda en la memoria y se manda después, incluso desde otro PC.
-5. Si vuelve a levantar el mismo equipo, **se actualiza**; no se crea otro.
+3. El técnico elige la **orden de la visita** (de la lista o escribiendo el número), o la empresa si no hay orden, y completa lo que el PC no traiga: código de inventario, sede, área, responsable o puesto, estado físico y una revisión rápida.
+4. Al guardar, el programa manda el equipo a esa orden: queda **asociado a la orden y guardado en la empresa** de la orden. Si no hay internet, queda en la memoria y se manda después, incluso desde otro PC.
+5. Si vuelve a levantar el mismo equipo, **se actualiza**; no se crea otro. En otra visita se usa otra OD: el equipo es el mismo y queda asociado a las dos.
 
 Ojo con las palabras: «empresa» aquí es el **cliente con póliza**, no el taller dueño de la clave `tp_`. La clave sigue diciendo a qué taller pertenece todo, y nunca debe ver ni tocar datos de otro taller.
 
@@ -22,26 +24,30 @@ Ojo con las palabras: «empresa» aquí es el **cliente con póliza**, no el tal
 
 Todas son `POST` a la misma URL, con `{"v":1,"clave":"tp_…","accion":"…", …}`. Responden `{"ok":true, …}` o `{"ok":false,"motivo":"texto para el técnico"}` con los mismos códigos de hoy (401, 404, 409, 413, 429, 5xx). El programa le muestra `motivo` al técnico tal cual.
 
-### 1. `poliza_clientes`: empresas con póliza de este taller
+### 1. Las órdenes: `listar` y `buscar`, las que ya usa PRUEBAS
 
-Pide: `{"texto":"filtro opcional por nombre o NIT"}`
+El programa usa las mismas dos acciones para elegir la orden. Lo único que se necesita es que **incluyan también las OD abiertas**:
 
-Responde:
+- `listar` con `{"texto":"","solo_pruebas":false,"limite":100}`: que salgan las OD, y que `texto` las encuentre por número o cliente.
+- `buscar` con `{"orden":"OD-0012"}` o `{"orden":"12"}`: con el prefijo, solo esa. Si es solo el número y hay una OS y una OD
+  iguales, devuelve las dos.
+- En cada orden, `orden` va con su prefijo (`"OD-0012"`). Agrega `"tipo_orden":"OD"` (u `"OS"`). Una OD puede venir sin equipo ni
+  lista de pruebas: que eso no la saque de la lista ni dañe la respuesta.
+- `cliente` puede ser el nombre de la empresa si es empresa; si es persona, solo el primer nombre, como hoy.
 
-```json
-{"ok": true, "clientes": [
-  {"id": "uuid", "nombre": "Empresa Ejemplo S.A.S.", "poliza": {"id": "uuid", "nombre": "Póliza anual 2027"}}
-]}
-```
+Dime cómo quedó hecha la orden OD (prefijo exacto, estados y cómo se relaciona con el cliente) si es distinto de esto.
 
-- Solo clientes empresa activos, por nombre, máximo 100. `poliza` puede ser `null`.
-- No mandes teléfonos, correos ni direcciones: el programa no los necesita.
+### 2. `poliza_clientes`: empresas para agregar equipos sin orden
 
-### 2. `poliza_equipo`: crear o actualizar un equipo
+Pide `{"texto":"filtro opcional por nombre o NIT"}` y responde
+`{"ok":true,"clientes":[{"id":"uuid","nombre":"Empresa Ejemplo S.A.S.","poliza":{"id":"uuid","nombre":"Póliza anual"}}]}`.
+Solo clientes que son empresa y están activos, por nombre, máximo 100. `poliza` puede ser `null`. Sin teléfonos, correos ni direcciones.
+
+### 3. `poliza_equipo`: crear o actualizar un equipo
 
 ```json
 {
-  "cliente_id": "uuid", "envio_id": "uuid", "pc": "USB taller", "programa": "LEVANTAMIENTO", "version": "1.0",
+  "orden_id": "uuid", "empresa": "Empresa Ejemplo", "envio_id": "uuid", "pc": "USB taller", "programa": "LEVANTAMIENTO", "version": "1.2",
   "fecha": "2026-12-28 10:30:00", "tecnico": "Nombre",
   "equipo": {
     "marca": "LENOVO", "modelo": "ThinkPad L14", "serie": "PFDEMO01", "huella": "32 letras y números, o vacío",
@@ -79,6 +85,11 @@ Responde:
 }
 ```
 
+- `orden_id` es el `id` que devolvieron `listar` o `buscar`. **La empresa sale de la orden**, no del programa.
+- Si el equipo se agrega sin orden, en vez de `orden_id` llega `"cliente_id": "uuid"` (el de `poliza_clientes`). Siempre llega
+  **uno de los dos**, nunca ambos. Con `cliente_id` el equipo queda en la empresa sin orden y la respuesta trae `"orden": null`.
+- `empresa` es el nombre que el técnico escribió en su memoria: es solo informativo. No crees clientes con ese texto.
+
 Valores fijos:
 
 - `tipo`: Portátil, Escritorio, Todo en uno, Mini PC, Tableta, Servidor, Otro. Manda el de `ficha`, porque el técnico lo pudo corregir; igual con `nombre_red`.
@@ -98,12 +109,12 @@ Valores fijos:
 Responde:
 
 ```json
-{"ok": true, "equipo_id": "uuid", "resultado": "creado", "subir": {"0": "URL firmada para PUT"}}
+{"ok": true, "equipo_id": "uuid", "orden": "OD-0012", "resultado": "creado", "subir": {"0": "URL firmada para PUT"}}
 ```
 
 `resultado` es `creado` o `actualizado`. `subir` funciona igual que en `enviar`: la clave es la posición del archivo.
 
-**Cómo reconocer que es el mismo equipo** (dentro del mismo cliente, en este orden):
+**Cómo reconocer que es el mismo equipo** (dentro del mismo cliente, el de la orden o el de `cliente_id`, en este orden):
 
 1. Por `serie` + `marca`, sin importar mayúsculas, si trae serie.
 2. Si no trae serie, por `huella` (identifica la placa base; sirve para los equipos armados).
@@ -111,21 +122,28 @@ Responde:
 
 Reglas:
 
+- Asocia el equipo a la orden sin repetirlo: una orden OD tiene muchos equipos, y un equipo puede estar en muchas órdenes.
+- Si la orden no existe o es de otro taller: 404. Si está cerrada o anulada, o su cliente no es una empresa: 409 con un motivo claro.
+- Si la orden es OS (la normal, de un solo equipo): 409 con el motivo «Esta orden no es de levantamiento». Así un número
+  equivocado no mete equipos donde no van.
+- Guarda qué levantamiento se hizo en cada orden, para que la orden vieja siga mostrando cómo estaba el equipo ese día.
 - El mismo `envio_id` repetido **no duplica nada**: responde lo mismo, con URL nuevas para los archivos que falten. El programa reintenta con el mismo `envio_id` si se corta internet.
 - Si el código de inventario ya lo tiene **otro** equipo de esa empresa, responde 409 con un motivo claro.
 - Si la serie ya está en **otra** empresa del mismo taller, no lo muevas solo: responde 409 y di en cuál está.
-- Al actualizar, no borres lo que se haya escrito a mano en la página ni las órdenes del equipo. Guarda la fecha de cada levantamiento para ver el historial.
-- Este programa solo crea o actualiza equipos y sube su ficha. No puede borrar ni cambiar nada más.
+- Al actualizar, no borres lo que se haya escrito a mano en la página ni las otras órdenes del equipo. Guarda la fecha de cada levantamiento para ver el historial.
+- Este programa solo crea o actualiza equipos, los asocia a la orden y sube su ficha. No puede borrar ni cambiar nada más.
 
-### 3. `poliza_confirmar`: ya se subió la ficha
+### 4. `poliza_confirmar`: ya se subió la ficha
 
 Pide `{"envio_id":"uuid"}` y responde `{"ok":true,"pendientes":[]}`. En `pendientes` van las posiciones de los archivos que no llegaron; el programa lo vuelve a intentar.
 
 ## Lo que necesito ver en la página
 
+0. **Dentro de la orden OD**: la lista de equipos levantados en esa visita, cuántos van, su calificación, sus fichas PDF y un
+   enlace a cada equipo de la empresa. Quitar un equipo de la orden no lo borra de la empresa.
 1. **Empresas con póliza**: crear y editar empresa (nombre, NIT, contacto, sedes) y su póliza: nombre, fecha de inicio y fin, cuántos equipos cubre, cada cuánto es el mantenimiento y estado (activa, vencida, suspendida).
 2. **Equipos de la empresa**: lista con código, tipo, marca y modelo, serie, sede, área, responsable, calificación (verde, naranja, rojo) y fecha del último levantamiento. Con buscador, filtros por sede, área y calificación, y exportar a Excel.
-3. **Ficha del equipo**: todos los datos, hallazgos, PDF de la ficha, historial de levantamientos y sus órdenes de servicio. Poder editar la ubicación, dar de baja (sin borrar) y agregar a mano equipos que no son PC (impresoras, routers, UPS).
+3. **Ficha del equipo**: todos los datos, hallazgos, PDF de la ficha, historial de levantamientos y sus órdenes de servicio. Poder editar la ubicación, dar de baja (sin borrar) y **agregar equipos a mano** desde la empresa o desde la orden OD: PC, impresoras, routers, UPS, lo que sea.
 4. **Resumen de la empresa**: total de equipos, cuántos van contra los que cubre la póliza, cuántos hay de cada calificación y la lista de recomendaciones, para armar la cotización. Si se pasan del cupo, avisa pero no bloquees el levantamiento.
 5. **Programas y licencias**: en la ficha del equipo, la lista de programas con buscador y sus licencias. En la empresa, una vista
    que agrupe por programa (en cuántos y en cuáles equipos está) y otra con los que necesitan licencia, donde el administrador
@@ -136,17 +154,19 @@ Pide `{"envio_id":"uuid"}` y responde `{"ok":true,"pendientes":[]}`. En `pendien
 
 ## Privacidad
 
-- El programa **no manda** claves de producto (ni completas ni los últimos dígitos), usuarios, contraseñas, correos, direcciones IP, archivos ni capturas de pantalla. No agregues campos para eso.
-- `responsable` es opcional y lo escribe el técnico; puede ser solo el puesto. Solo lo ve quien tenga acceso a esa empresa.
+- El programa **no manda** claves de producto (ni completas ni los últimos dígitos), usuarios de Windows, contraseñas, correos, direcciones IP, archivos ni capturas de pantalla. No agregues campos para eso.
+- `responsable` es opcional; puede ser solo el puesto. Si el PC trae el nombre de quien lo usa, el programa lo propone y el técnico lo revisa antes de guardar. Solo lo ve quien tenga acceso a esa empresa.
 - Las fichas PDF van en almacenamiento privado, con URL firmadas que vencen.
 - La clave `tp_` no debe quedar en registros ni en mensajes de error.
 
 ## Pruebas que te pido antes de darlo por listo
 
-1. Crear un equipo, y volver a enviarlo con otro `envio_id`: debe quedar uno solo, actualizado.
+1. Crear un equipo, y volver a enviarlo con otro `envio_id`: debe quedar uno solo, actualizado, y una sola vez en la orden.
+   Enviarlo después con otra OD de la misma empresa: sigue siendo uno solo, asociado a las dos órdenes.
+   Con `cliente_id` (sin orden) también se crea, y si después llega con una OD, es el mismo equipo.
 2. Repetir el mismo `envio_id`: no cambia nada.
 3. Dos equipos armados sin serie y con `huella` distinta: quedan dos.
-4. Una clave de otro taller no ve ni modifica estas empresas (404).
+4. Una clave de otro taller no ve ni modifica estas órdenes ni empresas (404). Con una orden OS o una OD cerrada responde 409.
 5. Un equipo de escritorio con `bateria: {}` y campos vacíos se guarda bien.
 6. Un equipo con 300 programas se guarda bien, y al volver a enviarlo con 299 quedan 299.
 7. Las acciones de PRUEBAS (`probar`, `buscar`, `listar`, `enviar`, `confirmar`) siguen funcionando igual.

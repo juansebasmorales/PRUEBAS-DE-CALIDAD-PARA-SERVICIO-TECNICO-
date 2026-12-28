@@ -10,8 +10,14 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
+ORDENES = [{"id": "o12", "orden": "OD-0012", "cliente": "Demo", "estado": "abierta"},
+           {"id": "o13", "orden": "OD-0013", "cliente": "Demo", "estado": "abierta"},
+           {"id": "s12", "orden": "OS-0012", "cliente": "Otro", "estado": "abierta"}]
+CLIENTE = {"o12": "c1", "o13": "c1", "s12": "c2"}
+
+
 class Pagina(BaseHTTPRequestHandler):
-    """Cumple el contrato propuesto: poliza_clientes, poliza_equipo, PUT del archivo y poliza_confirmar."""
+    """Cumple el contrato propuesto: listar y buscar (los de siempre), poliza_equipo, PUT del archivo y poliza_confirmar."""
     equipos, envios, archivos, cortar = {}, {}, {}, False
 
     def log_message(self, *a):
@@ -32,14 +38,18 @@ class Pagina(BaseHTTPRequestHandler):
         d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if d["clave"] != "tp_prueba":
             return self._json(401, {"ok": False, "motivo": "clave"})
+        if d["accion"] in ("listar", "buscar"):
+            if Pagina.cortar:
+                return self._json(503, {"ok": False, "motivo": "caída"})
+            q = d.get("texto") or d.get("orden") or ""
+            return self._json(200, {"ok": True, "ordenes": [o for o in ORDENES if q.lstrip("ODS-0") in o["orden"]]})
         if d["accion"] == "poliza_clientes":
-            return self._json(200, {"ok": True, "clientes": [{"id": "c1", "nombre": "Empresa Demo S.A.S.",
-                                                             "poliza": {"id": "p1", "nombre": "Póliza anual"}}]})
+            return self._json(200, {"ok": True, "clientes": [{"id": "c1", "nombre": "Empresa Demo S.A.S.", "poliza": None}]})
         if d["accion"] == "poliza_equipo":
             if Pagina.cortar:
                 return self._json(503, {"ok": False, "motivo": "caída"})
             e = d["equipo"]
-            k = (d["cliente_id"], e["serie"] or e["huella"] or d["ficha"]["codigo"])
+            k = (CLIENTE[d["orden_id"]] if "orden_id" in d else d["cliente_id"], e["serie"] or e["huella"] or d["ficha"]["codigo"])
             r = "actualizado" if k in Pagina.equipos else "creado"
             Pagina.equipos[k] = d
             Pagina.envios[d["envio_id"]] = d["archivos"][0]["tam"]
@@ -161,6 +171,25 @@ class Programas(unittest.TestCase):
                 self.assertEqual(len(list(csv.reader(fh, delimiter=";"))), 202)
 
 
+class DelPC(unittest.TestCase):
+    def test_llena_lo_que_sirve(self):
+        self.assertEqual(inv.ordenar_ficha({"etiqueta": "ACT-0045", "descripcion": "PC de caja", "usuario": "mperez",
+                                            "nombre": "Persona  Demo", "sitio": "Cali-Norte", "area": "Contabilidad"}),
+                         {"codigo": "ACT-0045", "sede": "Cali-Norte", "area": "Contabilidad", "responsable": "Persona Demo",
+                          "observaciones": "PC de caja"})
+
+    def test_ignora_rellenos_y_genericos(self):
+        for t in ("No Asset Tag", "No Asset Information", "Default string", "To Be Filled By O.E.M.", "", "0000000", "Asset-1234567890",
+                  "NoAsset", "N/A", "Not Specified", "xxxxxxx", "Chassis Asset Tag", "Default-First"):
+            self.assertEqual(inv.ordenar_ficha({"etiqueta": t}), {}, t)
+        for n in ("Usuario", "PC", "admin", "Administrador", "HP", "user 1", "demo@correo.com", "Cuenta integrada para la administración"):
+            self.assertEqual(inv.ordenar_ficha({"nombre": n, "usuario": "x"}), {}, n)
+        self.assertEqual(inv.ordenar_ficha({"nombre": "mperez", "usuario": "MPerez"}), {})
+        self.assertEqual(inv.ordenar_ficha({"nombre": "Administracion Ventas Hidalgo", "usuario": "x"})["responsable"],
+                         "Administracion Ventas Hidalgo")
+        self.assertEqual(inv.ordenar_ficha({"sitio": "Default-First-Site-Name", "x": None}), {})
+
+
 class Guardar(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -203,7 +232,7 @@ class Guardar(unittest.TestCase):
         with open(tabla, encoding="utf-8-sig", newline="") as fh:
             filas = list(csv.reader(fh, delimiter=";"))
         self.assertEqual(len(filas), 31)
-        self.assertEqual({len(f) for f in filas}, {25})
+        self.assertEqual({len(f) for f in filas}, {26})
         self.assertEqual(filas[1][22], "'=1+1")
 
     def test_nombres_de_windows(self):
@@ -217,7 +246,7 @@ class Enviar(Guardar):
     def setUp(self):
         super().setUp()
         Pagina.equipos, Pagina.envios, Pagina.archivos, Pagina.cortar = {}, {}, {}, False
-        self.emp.enlazar(inv.clientes("tp_prueba")[0])
+        self.emp.enlazar("OD-0012", "o12")
 
     def test_envia_actualiza_y_no_repite(self):
         for esperado in ("creado", "actualizado"):
@@ -237,10 +266,62 @@ class Enviar(Guardar):
         inv.enviar("tp_prueba", self.emp, pendiente, "USB")
         self.assertEqual(self.emp.pendientes(), [])
 
-    def test_otro_cliente_vuelve_a_mandar(self):
+    def test_orden_escrita_sin_internet(self):
+        emp = self.emp = inv.Empresa(self.tmp.name, "Otra Demo")
+        emp.fijar_orden("od 12")
+        self.guardar(equipo())
+        with self.assertRaises(ValueError):
+            inv.enviar("tp_prueba", emp, emp.pendientes()[0], "USB")
+        inv.resolver_ordenes("tp_prueba", emp)
+        self.assertEqual((emp.pendientes()[0]["orden"]["id"], emp.orden["id"]), ("o12", "o12"))   # no la OS-0012
+        inv.enviar("tp_prueba", emp, emp.pendientes()[0], "USB")
+        emp.fijar_orden("OD-9999")
+        self.guardar(equipo())
+        with self.assertRaises(ValueError):
+            inv.resolver_ordenes("tp_prueba", emp)
+        self.assertEqual(len(emp.pendientes()), 1)
+
+    def test_segunda_visita_no_mueve_la_primera(self):
         inv.enviar("tp_prueba", self.emp, self.guardar(equipo()), "USB")
-        self.emp.enlazar({"id": "c2", "nombre": "Otra"})
-        self.assertEqual(len(self.emp.pendientes()), 1)
+        self.emp.enlazar("OD-0013", "o13")
+        self.assertEqual(self.emp.pendientes(), [])
+        self.assertEqual(self.emp.fichas()[0]["orden"]["id"], "o12")
+        r = inv.enviar("tp_prueba", self.emp, self.guardar(equipo()), "USB")
+        self.assertEqual((r["resultado"], self.emp.fichas()[0]["orden"]["id"]), ("actualizado", "o13"))
+
+    def test_directo_a_la_empresa_y_despues_con_orden(self):
+        emp = self.emp = inv.Empresa(self.tmp.name, "Sin Orden")
+        with self.assertRaises(ValueError):
+            inv.enviar("tp_prueba", emp, self.guardar(equipo()), "USB")
+        emp.enlazar_cliente(inv.clientes("tp_prueba")[0]["id"])
+        self.assertEqual(set(emp.datos), {"nombre", "orden", "cliente"})
+        inv.enviar("tp_prueba", emp, emp.pendientes()[0], "USB")
+        d = Pagina.equipos["c1", "PFDEMO01"]
+        self.assertEqual((d["cliente_id"], "orden_id" in d), ("c1", False))
+        emp.enlazar("OD-0012", "o12")
+        self.assertEqual(emp.pendientes(), [])
+        self.assertEqual(inv.enviar("tp_prueba", emp, self.guardar(equipo()), "USB")["resultado"], "actualizado")
+        d = Pagina.equipos["c1", "PFDEMO01"]
+        self.assertEqual((d["orden_id"], "cliente_id" in d), ("o12", False))
+
+    def test_orden_sin_encontrar_no_se_va_a_la_empresa(self):
+        self.emp.enlazar_cliente("c1")
+        self.emp.fijar_orden("OD-9999")
+        with self.assertRaises(ValueError):
+            inv.enviar("tp_prueba", self.emp, self.guardar(equipo()), "USB")
+        self.assertEqual(Pagina.equipos, {})
+
+    def test_misma_orden(self):
+        for a, b in (("od 12", "OD-0012"), ("OD-2567", "OD-2567"), ("12", "12"), ("", "")):
+            self.assertEqual(inv.numero_escrito(a), b)
+        for a, si in (("12", True), ("od12", True), ("OD-0012", True), ("OS-12", False), ("112", False), ("OD", False)):
+            self.assertEqual(inv.misma_orden(a, "OD-0012"), si, a)
+
+    def test_no_guarda_el_nombre_del_cliente(self):
+        o = inv.ordenes("tp_prueba", "OD-0012")[0]
+        self.emp.enlazar(o["orden"], o["id"])
+        self.assertEqual(set(self.emp.datos), {"nombre", "orden"})
+        self.assertEqual(set(self.emp.orden), {"orden", "id"})
 
     def test_la_clave_no_queda_en_disco(self):
         inv.enviar("tp_prueba", self.emp, self.guardar(equipo()), "USB")

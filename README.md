@@ -74,11 +74,16 @@ pulsa **PROBAR ESTA** (o doble clic); se pueden correr las que se quiera, en cua
 
 ## Levantamiento de equipos (empresas con póliza)
 
-`LEVANTAMIENTO.exe` va en la misma carpeta y hace el inventario de los equipos de una empresa. Se abre en cada equipo:
+`LEVANTAMIENTO.exe` va en la misma carpeta y hace el inventario de los equipos de una empresa. Se escribe la empresa y la
+orden de la visita (OD), y se abre en cada equipo:
 detecta solo el hardware, la salud de discos y batería, Windows, antivirus, firewall, monitores, impresoras, los programas
 instalados y las licencias (solo lee, no instala nada). El técnico pone código, sede, área, responsable y una revisión rápida, y **GUARDAR EQUIPO**.
 
-- La empresa, la sede y el área se recuerdan para el siguiente equipo. Volver a guardar el mismo equipo lo actualiza.
+- Lo que el PC traiga escrito se llena solo: etiqueta de inventario de la BIOS, descripción de Windows, nombre de quien lo usa y,
+  en un dominio, sede y área. El técnico lo revisa. Internet y cargador se marcan solos si están funcionando.
+- **Elegir en la página**: una orden o directo a la empresa. Sin internet se escribe el número de la orden y se enlaza al enviar. Todos los equipos de
+  la visita quedan en esa orden y en su empresa. Otra visita usa otra orden y no cambia la anterior.
+- La empresa, la orden, la sede y el área se recuerdan para el siguiente equipo. Volver a guardar el mismo equipo lo actualiza.
 - En `Levantamientos\<Empresa>\` quedan la ficha PDF de cada equipo, el reporte general en PDF y el inventario para Excel.
 - `Programas <Empresa>.csv`: un renglón por programa y equipo. Marca los que necesitan licencia, los que ya no tienen soporte
   y los de acceso remoto. **Nunca guarda claves de producto**, solo el tipo y el estado de cada licencia.
@@ -88,7 +93,8 @@ instalados y las licencias (solo lee, no instala nada). El técnico pone código
   sin internet queda pendiente y se manda con **Enviar pendientes**.
 - `Levantamientos` nunca se publica en Drive ni en GitHub.
 
-Código: `src\levantamiento.py` (ventana) `src\inventario.py` y `src\programas.py`. Pruebas: `py -m unittest prueba_levantamiento` desde `src`.
+Código: `src\levantamiento.py` (ventana), `src\inventario.py` y `src\programas.py`. Pruebas: `py -m unittest prueba_levantamiento` desde `src`.
+
 ## config.json
 
 - `carpeta_copia`: si se llena (p. ej. `C:\\Users\\PC\\OneDrive\\FOTOS EVIDENCIA`), al generar el reporte se copia

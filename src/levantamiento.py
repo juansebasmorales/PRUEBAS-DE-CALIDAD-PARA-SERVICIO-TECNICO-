@@ -22,7 +22,7 @@ import inventario as inv
 import pagina
 import pagina_ui
 
-VERSION = "1.0"
+VERSION = "1.2"
 
 if "__compiled__" in globals():
     BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -63,18 +63,22 @@ def boton(padre, texto, orden, principal=False, **kw):
                      fg="white" if principal else "#1c1f23", **kw)
 
 
-class ElegirCliente:
-    """Lista de las empresas con póliza de la página, con buscador."""
+class Elegir:
+    """A dónde van los equipos: una orden abierta o directo a una empresa. Lo que manda la página solo se muestra."""
 
     def __init__(self, app, al_elegir, texto=""):
         self.app, self.al_elegir, self.lista, self.consulta = app, al_elegir, [], 0
         t = self.top = tk.Toplevel(app.root)
-        t.title("Empresa en la página")
+        t.title("¿A dónde van estos equipos?")
         t.configure(bg="white", padx=18, pady=14)
         t.transient(app.root)
         t.grab_set()
+        self.modo = tk.StringVar(value="orden")
+        for valor, nombre in (("orden", "A una orden (y quedan en su empresa)"), ("empresa", "Directo a la empresa, sin orden")):
+            tk.Radiobutton(t, text=nombre, variable=self.modo, value=valor, bg="white", font=("Segoe UI", 10), anchor="w",
+                           command=self._cambiar_modo).pack(fill="x")
         fila = tk.Frame(t, bg="white")
-        fila.pack(fill="x")
+        fila.pack(fill="x", pady=(8, 0))
         self.ent = tk.Entry(fila, font=("Segoe UI", 11), width=38)
         self.ent.insert(0, texto)
         self.ent.pack(side="left")
@@ -87,18 +91,23 @@ class ElegirCliente:
         self.caja.bind("<Double-1>", lambda e: self._usar())
         pie = tk.Frame(t, bg="white")
         pie.pack(fill="x", pady=(12, 0))
-        boton(pie, "USAR ESTA EMPRESA", self._usar, True).pack(side="right")
+        boton(pie, "USAR", self._usar, True).pack(side="right")
         boton(pie, "Cancelar", t.destroy).pack(side="right", padx=8)
+        self._buscar()
+
+    def _cambiar_modo(self):
+        self.ent.delete(0, "end")
         self._buscar()
 
     def _buscar(self):
         self.consulta += 1
         n, texto, clave = self.consulta, self.ent.get(), self.app.clave_pagina
+        buscar = inv.ordenes if self.modo.get() == "orden" else inv.clientes
         self.lbl.configure(text="Buscando...", fg=GRIS)
 
         def hilo():
             try:
-                res, msg = inv.clientes(clave, texto), ""
+                res, msg = buscar(clave, texto), ""
             except pagina.ErrorPagina as e:
                 res, msg = [], inv.error_texto(e)
             self.app.ui_async(self._mostrar, n, res, msg)
@@ -108,11 +117,14 @@ class ElegirCliente:
         if n != self.consulta or not self.top.winfo_exists():
             return
         self.lista = res
+        orden = self.modo.get() == "orden"
         self.caja.delete(0, "end")
         for c in res:
-            pol = c.get("poliza") or {}
-            self.caja.insert("end", c.get("nombre", "") + (f"   ({pol['nombre']})" if pol.get("nombre") else ""))
-        self.lbl.configure(text=msg or (f"{len(res)} empresa(s). Elige la que corresponde." if res else
+            self.caja.insert("end", "   ".join(x for x in (c.get("orden"), c.get("cliente"), c.get("nombre"),
+                                                           c.get("estado_nombre") or c.get("estado")) if x))
+        self.lbl.configure(text=msg or (f"{len(res)} orden(es). Elige la de esta visita." if res and orden else
+                                        f"{len(res)} empresa(s). Elige la que corresponde." if res else
+                                        "No hay órdenes abiertas con ese dato. Se crean en la página." if orden else
                                         "No hay empresas con póliza con ese nombre. Se crean en la página."),
                            fg=GRIS if res else "#d93025")
         if res:
@@ -122,7 +134,7 @@ class ElegirCliente:
         s = self.caja.curselection()
         if s:
             self.top.destroy()
-            self.al_elegir(self.lista[s[0]])
+            self.al_elegir(self.lista[s[0]], self.modo.get())
 
 
 class App:
@@ -146,6 +158,7 @@ class App:
         self.mio = self.cfg.setdefault("levantamiento", {})
         self.clave_pagina: str | None = None    # descifrada con el PIN; solo en memoria
         self.eq: dict | None = None
+        self.del_pc: dict = {}                  # campos de la ficha que el PC trae escritos
         self.guardado = True
         self.enviando = False
         self.q: queue.Queue = queue.Queue()
@@ -205,16 +218,19 @@ class App:
         cab.pack(fill="x")
         tk.Label(cab, text="Empresa", bg=AZUL, fg="white", font=("Segoe UI", 11, "bold")).pack(side="left")
         self.var_empresa = tk.StringVar(value=self.mio.get("empresa", ""))
-        self.cmb_empresa = ttk.Combobox(cab, textvariable=self.var_empresa, values=inv.empresas(RAIZ), width=32,
+        self.cmb_empresa = ttk.Combobox(cab, textvariable=self.var_empresa, values=inv.empresas(RAIZ), width=26,
                                         font=("Segoe UI", 11))
         self.cmb_empresa.pack(side="left", padx=8)
         self.cmb_empresa.bind("<<ComboboxSelected>>", lambda e: self._cambio_empresa())
         self.cmb_empresa.bind("<FocusOut>", lambda e: self._cambio_empresa())
-        boton(cab, "Buscar en la página", self._elegir_cliente).pack(side="left")
+        tk.Label(cab, text="Orden", bg=AZUL, fg="white", font=("Segoe UI", 11, "bold")).pack(side="left")
+        self.var_orden = tk.StringVar()
+        tk.Entry(cab, textvariable=self.var_orden, width=10, font=("Segoe UI", 11)).pack(side="left", padx=8)
+        boton(cab, "Elegir en la página", self._elegir).pack(side="left")
         self.lbl_empresa = tk.Label(cab, bg=AZUL, fg="white", font=("Segoe UI", 10))
         self.lbl_empresa.pack(side="left", padx=12)
         self.var_tecnico = tk.StringVar(value=self.mio.get("tecnico") or self.cfg.get("tecnico", ""))
-        tk.Entry(cab, textvariable=self.var_tecnico, width=16, font=("Segoe UI", 10)).pack(side="right")
+        tk.Entry(cab, textvariable=self.var_tecnico, width=14, font=("Segoe UI", 10)).pack(side="right")
         tk.Label(cab, text="Técnico", bg=AZUL, fg="white", font=("Segoe UI", 10)).pack(side="right", padx=6)
 
         pie = tk.Frame(r, bg=FONDO, padx=14, pady=10)     # antes que el centro: así nunca se queda sin sitio
@@ -298,13 +314,14 @@ class App:
         def hilo():
             try:
                 eq = inv.detectar_equipo(os.path.join(PROPIAS, "discos.exe"), lambda t: self.ui_async(self.estado, t))
-                self.ui_async(self._detectado, eq)
+                del_pc = inv.ficha_del_pc()
+                self.ui_async(self._detectado, eq, del_pc)
             except Exception:
                 self.ui_async(self._error, *sys.exc_info())
         threading.Thread(target=hilo, daemon=True).start()
 
-    def _detectado(self, eq):
-        self.eq = eq
+    def _detectado(self, eq, del_pc):
+        self.eq, self.del_pc = eq, del_pc
         self.lbl_equipo.configure(text=" ".join(x for x in (eq["marca"], eq["modelo"]) if x) or "Equipo sin marca")
         for fila in inv.datos_equipo(eq)[1:]:
             self.tabla.insert("", "end", values=fila)
@@ -363,15 +380,18 @@ class App:
         emp = self._empresa()
         f = emp.buscar(self.eq) if emp else None
         base = f["ficha"] if f else {"sede": self.mio.get("sede", ""), "area": self.mio.get("area", ""),
-                                     "tipo": self.eq["tipo"], "nombre_red": self.eq["nombre_red"], "estado_fisico": "Bueno"}
+                                     "tipo": self.eq["tipo"], "nombre_red": self.eq["nombre_red"], "estado_fisico": "Bueno",
+                                     **self.del_pc}
         for k, v in self.vars.items():
             v.set(base.get(k, ""))
         for k, v in self.rev.items():
             v.set((f["revision"].get(k) if f else None) or
-                  ("Bien" if k == "red" and pagina_en_linea() else inv.RESPUESTAS[0]))
+                  ("Bien" if k == "red" and pagina_en_linea() or k == "cargador" and con_corriente() else inv.RESPUESTAS[0]))
         self.guardado = bool(f)
         self.estado(f"Este equipo ya se levantó el {pagina.fecha_corta(f['fecha'])}: al guardar se actualiza su ficha." if f else
-                    "Listo: completa la ficha y pulsa GUARDAR EQUIPO.", AZUL if f else GRIS)
+                    "Listo: completa la ficha y pulsa GUARDAR EQUIPO." + (
+                        f" Tomado del PC, revísalo: {', '.join(n.lower() for k, n in inv.FICHA if k in self.del_pc)}."
+                        if self.del_pc else ""), AZUL if f else GRIS)
 
     def _revision(self) -> dict:
         return {k: v.get() for k, v in self.rev.items()}
@@ -415,14 +435,17 @@ class App:
         emp = self._empresa()
         nombre = emp.nombre if emp else ""
         if not nombre:
-            txt = "Escribe el nombre o búscala en la página"
+            txt = "Escribe la empresa"
         else:
             fichas = emp.fichas()
             falta = sum(1 for f in fichas if (f.get("envio") or {}).get("estado") != "confirmado")
-            txt = f"{len(fichas)} equipo(s)" + (f", {falta} sin enviar" if falta else "") + \
-                  ("" if emp.enlace else ", sin enlazar con la página")
+            txt = f"{len(fichas)} equipo(s)" + (f", {falta} sin enviar" if falta else "")
+            if emp.cliente and not self.var_orden.get().strip() and not emp.orden.get("orden"):
+                txt += ", directo a la empresa"
         self.lbl_empresa.configure(text=txt)
         if nombre != getattr(self, "_ultima", None):
+            if emp and emp.orden.get("orden") or getattr(self, "_ultima", ""):     # la de esa empresa, nunca la de otra
+                self.var_orden.set(emp.orden.get("orden", "") if emp else "")
             self._ultima = nombre
             if self.eq and self.guardado:     # no se borra lo que ya se escribió
                 self._cargar_ficha()
@@ -436,22 +459,29 @@ class App:
             self.clave_pagina = pagina_ui.pedir_pin(self)
         return bool(self.clave_pagina)
 
-    def _elegir_cliente(self):
+    def _elegir(self):
         if self._con_clave():
-            ElegirCliente(self, self._enlazar, self.var_empresa.get())
+            Elegir(self, self._enlazar, self.var_orden.get())
 
-    def _enlazar(self, cliente: dict):
+    def _enlazar(self, elegido: dict, modo: str = "orden"):
+        if modo == "empresa" and not self._empresa():
+            self.var_empresa.set(inv.limpio(elegido["nombre"]))
         emp = self._empresa()
-        if emp is None or not emp.fichas():       # empresa nueva: toma el nombre de la página
-            self.var_empresa.set(inv.limpio(cliente.get("nombre", "")))
-            emp = self._empresa()
-        elif not messagebox.askyesno("LEVANTAMIENTO", f"¿Enlazar los equipos de «{emp.nombre}» con «{cliente['nombre']}» "
-                                                      "de la página?", parent=self.root):
+        if not emp:
+            self.estado("Escribe primero el nombre de la empresa y vuelve a elegir la orden.", "#d93025")
+            self.cmb_empresa.focus_set()
             return
-        emp.enlazar({k: cliente.get(k) for k in ("id", "nombre", "poliza")})
+        if modo == "empresa":
+            emp.enlazar_cliente(elegido["id"])
+            txt = f"Los equipos de {emp.nombre} se agregan directo a la empresa «{elegido['nombre']}» de la página."
+        else:
+            emp.enlazar(elegido["orden"], elegido["id"])
+            txt = f"Los equipos de {emp.nombre} quedan en la orden {elegido['orden']}."
+        self._ultima = emp.nombre
+        self.var_orden.set(emp.orden.get("orden", ""))
         self.cmb_empresa.configure(values=inv.empresas(RAIZ))
         self._cambio_empresa()
-        self.estado(f"Empresa enlazada con la página: {cliente['nombre']}", COLOR["Bueno"])
+        self.estado(txt, COLOR["Bueno"])
 
     def _configurar(self):
         def listo():
@@ -466,6 +496,8 @@ class App:
             self.estado("Escribe o elige la empresa (arriba).", "#d93025")
             self.cmb_empresa.focus_set()
             return
+        emp.fijar_orden(self.var_orden.get())
+        self.var_orden.set(emp.orden.get("orden", ""))     # como la muestra la página: OD-0012
         try:
             f = emp.guardar(self.eq, {k: v.get() for k, v in self.vars.items()}, self._revision(),
                             self.var_tecnico.get().strip(), VERSION, self.cfg.get("umbral_bateria", 60))
@@ -489,7 +521,7 @@ class App:
         self._cambio_empresa()
         self.estado(f"Guardado: {f['clave']} ({f['calificacion']}). Ya puedes pasar al siguiente equipo." + aviso,
                     "#b06000" if aviso else COLOR["Bueno"])
-        if self.clave_pagina and emp.enlace:
+        if self.clave_pagina and inv.con_destino(f):
             self._enviar()
 
     def _enviar(self):
@@ -502,9 +534,9 @@ class App:
             return
         if not self._con_clave():
             return
-        if not emp.enlace:
-            self.estado("Elige a qué empresa de la página corresponden estos equipos y vuelve a enviar.", "#b06000")
-            ElegirCliente(self, self._enlazar, emp.nombre)
+        if not all(map(inv.con_destino, fichas)):
+            self.estado("Elige la orden o la empresa de estos equipos y vuelve a enviar.", "#b06000")
+            Elegir(self, self._enlazar, self.var_orden.get())
             return
         self.enviando = True
         self.btn_enviar.configure(state="disabled")
@@ -513,7 +545,8 @@ class App:
         def hilo():
             bien, errores = 0, []
             try:
-                for n, f in enumerate(fichas, 1):
+                inv.resolver_ordenes(clave, emp)
+                for n, f in enumerate(emp.pendientes(), 1):
                     self.ui_async(self.estado, f"Enviando {n} de {len(fichas)}: {f['clave']}...")
                     try:
                         inv.enviar(clave, emp, f, pc)
@@ -522,6 +555,10 @@ class App:
                         errores.append(f"{f['clave']}: {inv.error_texto(e)}")
                         if e.reintentar or e.codigo == 401:    # sin conexión o clave mala: los demás fallarían igual
                             break
+            except pagina.ErrorPagina as e:
+                errores.append(inv.error_texto(e))
+            except ValueError as e:
+                errores.append(f"{e}.")
             except Exception as e:  # noqa: BLE001
                 errores.append(f"{type(e).__name__}: {e}")
             self.ui_async(self._enviado, bien, len(fichas), errores)
@@ -556,6 +593,15 @@ class App:
                 "LEVANTAMIENTO", "Este equipo no se ha guardado. ¿Cerrar sin guardar?", parent=self.root):
             return
         self.root.destroy()
+
+
+def con_corriente() -> bool:
+    """El cargador o el cable está dando corriente en este momento."""
+    b = (ctypes.c_ubyte * 12)()
+    try:
+        return bool(ctypes.windll.kernel32.GetSystemPowerStatus(b)) and b[0] == 1
+    except Exception:
+        return False
 
 
 def pagina_en_linea() -> bool:
