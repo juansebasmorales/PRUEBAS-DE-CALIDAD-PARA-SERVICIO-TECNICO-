@@ -3,7 +3,8 @@ Compila PRUEBAS.exe (un solo archivo, pide administrador solo) con Nuitka.
 
     py construir_exe.py
 
-Necesita (una vez):  py -m pip install nuitka pillow zstandard
+Necesita (una vez):  py -m pip install nuitka pillow zstandard   y Rust (https://rustup.rs, versión gnu)
+Primero compila los programas propios de src\\propias y los deja en ProgramData\\PROPIAS (solo eso: --propias).
 Resultado: PRUEBAS.exe en esta carpeta, junto a ProgramData\\ (las herramientas) e Informes\\.
 """
 
@@ -36,7 +37,30 @@ def crear_icono() -> None:
     img.save(ICONO, sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
 
 
+def propias() -> bool:
+    """Compila los programas propios (Rust) y los copia a ProgramData\\PROPIAS."""
+    cargo = shutil.which("cargo") or os.path.expanduser(r"~\.cargo\bin\cargo.exe")
+    if not os.path.isfile(cargo):
+        print("FALLA: falta Rust (https://rustup.rs) para compilar los programas propios.")
+        return False
+    salida = os.path.join(BUILD, "propias")
+    if subprocess.run([cargo, "build", "--release", "--locked"], cwd=os.path.join(SRC, "propias"),
+                      env={**os.environ, "CARGO_TARGET_DIR": salida}).returncode != 0:
+        print("FALLA: no se pudieron compilar los programas propios.")
+        return False
+    destino = os.path.join(APP_DIR, "ProgramData", "PROPIAS")
+    os.makedirs(destino, exist_ok=True)
+    for n in sorted(os.listdir(os.path.join(SRC, "propias", "src", "bin"))):
+        exe = n[:-3] + ".exe"
+        shutil.copy2(os.path.join(salida, "release", exe), os.path.join(destino, exe))
+    return True
+
+
 def main() -> int:
+    if not propias():
+        return 1
+    if "--propias" in sys.argv:
+        return 0
     ver = version()
     if not os.path.isfile(ICONO):
         crear_icono()

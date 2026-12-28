@@ -1,8 +1,8 @@
-# PRUEBAS v23.0 — recorrido de diagnóstico con evidencia automática
+# PRUEBAS v24.0 — recorrido de diagnóstico con evidencia automática
 
 `PRUEBAS.exe` guía al técnico por todas las pruebas de un equipo, **detecta sola** todo lo que se puede detectar
 y **toma una foto de la pantalla** como evidencia de cada prueba. Al terminar deja el checklist en HTML con las
-fotos, el informe de batería y el de AIDA64, todo en `Informes\<orden>\`, y si está conectado a la página de órdenes
+fotos, el informe de batería y el de hardware, todo en `Informes\<orden>\`, y si está conectado a la página de órdenes
 de servicio envía solos los resultados, el reporte PDF y las fotos a la orden.
 
 ## Descargar el programa listo para usar
@@ -14,8 +14,8 @@ La carpeta completa (`PRUEBAS.exe` + herramientas portables de `ProgramData`) es
   que falta o cambió.
 - Dentro de la carpeta del programa: `ACTUALIZAR.bat` la deja al día.
 
-Este repositorio tiene **solo el código** (`src\`) y los scripts. Los programas de terceros (AIDA64, HWMonitor,
-HD Tune, Hard Disk Sentinel, CrystalDiskInfo…) no se suben aquí: van en la carpeta de Drive.
+Este repositorio tiene **solo el código** (`src\`) y los scripts. Los programas ya compilados y los de terceros que
+quedan de reserva no se suben aquí: van en la carpeta de Drive.
 
 > Las versiones anteriores eran un menú `.BAT` (PRUEBAS v10 a v21). `PRUEBAS v21.BAT` queda como referencia.
 
@@ -25,19 +25,37 @@ HD Tune, Hard Disk Sentinel, CrystalDiskInfo…) no se suben aquí: van en la ca
 PRUEBAS\
 ├── PRUEBAS.exe        <- el programa (pide administrador solo)
 ├── config.json        <- se crea la primera vez (técnico, carpeta de copia, rutas de herramientas)
-├── ProgramData\       <- herramientas portables (no van en el repositorio)
-└── Informes\<orden>\  <- checklist, fotos\, informes de batería y AIDA64, resultado.json
+├── ProgramData\       <- PROPIAS\ (los programas propios) y los de terceros, de reserva (no van en el repositorio)
+└── Informes\<orden>\  <- checklist, fotos\, informes de batería y hardware, resultado.json
 ```
+
+## Programas propios
+
+Las pruebas usan programas hechos en Rust (`src\propias`). Los de otras marcas solo se abren si falta `PROPIAS`.
+
+| Programa | Qué hace | Antes |
+|---|---|---|
+| `discos.exe` | Estado SMART de todos los discos, lectura y escritura con gráfica (**solo SSD**) y revisión de superficie | CrystalDiskInfo, Hard Disk Sentinel, HD Tune |
+| `temperaturas.exe` | Procesador, video, discos y placa: ahora, mínima y máxima | HWMonitor |
+| `teclado.exe`, `pantalla.exe`, `sonido.exe` (`--mic`) | Teclas, colores, parlantes y micrófono | varios |
+| `estres.exe` | Esfuerzo de procesador, RAM, video y memoria de video; comprueba los resultados | Prime95, FurMark, OCCT |
+| `informe.exe` | Informe de hardware en HTML | AIDA64 |
+
+- La escritura se mide en un archivo temporal que se borra solo; nunca toca los datos del disco.
+- La temperatura del procesador solo se puede leer con un controlador. Se usa **PawnIO** (código abierto, firmado):
+  `temperaturas.exe` lo instala en silencio y lo quita al cerrarse. Si el equipo se apaga a la mitad, se quita la
+  próxima vez que se abra PRUEBAS. Si el equipo ya lo tenía, no se toca.
+- `PawnIO_setup.exe` (2.2.0, https://github.com/namazso/PawnIO.Setup) va en `ProgramData\PROPIAS\controlador`.
 
 ## Cómo funciona
 
 1. Al abrir, ya empieza a detectar el hardware y la licencia y a conectar el Wi-Fi (`ProgramData\WIFI.xml`).
 2. Escribe el **número de orden** y pulsa **INICIAR** (o Enter). Se minimiza y aparece una **barra flotante**.
-3. En segundo plano: informe de batería, AIDA64 y HWMonitor (este registra los máximos de temperatura de todo el
-   recorrido).
+3. En segundo plano: informe de batería, informe de hardware, lectura y escritura del SSD y Temperaturas (registra
+   las máximas de todo el recorrido).
 4. Cada prueba:
    - **Automática** (se resuelve sola y abre la ventana que lo demuestra para la foto): controladores,
-     licencia de Windows, salud de discos (CrystalDiskInfo + Hard Disk Sentinel), Bluetooth, red, Wi-Fi, DVD (N/A si
+     licencia de Windows, salud de discos, lectura y escritura del SSD (N/A si solo hay HDD), Bluetooth, red, Wi-Fi, DVD (N/A si
      no hay), salud de batería.
    - **Se aprueba sola cuando la detecta**: touchpad (prueba propia), cargador, cable de red, Wi-Fi, monitor
      HDMI/VGA.
@@ -47,7 +65,7 @@ PRUEBAS\
    prueba** o seguir con las pendientes. El reporte se genera solo y con **GENERAR REPORTE** se vuelve a generar.
 
 Si se cierra a la mitad, al escribir la misma orden dice **cuáles pruebas faltan** y pregunta si continuar solo
-con esas (HWMonitor y HD Tune solo se abren si su prueba sigue pendiente). Si ya están todas hechas, lo dice y abre
+con esas (Temperaturas y la prueba del SSD solo se abren si su prueba sigue pendiente). Si ya están todas hechas, lo dice y abre
 la revisión sin correr nada.
 
 **PRUEBA SUELTA** (pantalla principal): sin orden ni página. Sale la lista de pruebas, se elige cualquiera y se
@@ -74,8 +92,8 @@ de la empresa (primero las que están en pruebas) con número, estado, cliente, 
 ingreso, y un buscador por número, nombre, marca, modelo, serie o QR del comprobante. Se elige si son pruebas de
 **entrada** o de **salida**. Al terminar el recorrido se envían solos los resultados, el **reporte del checklist
 en PDF (sin fotos)**, **todas las fotos** en su prueba (primero las de las fallas; la página acepta 60 archivos por
-envío y el programa lee ese límite) y los informes de batería (p12) y AIDA64 (p17) en PDF, con las claves de
-producto tapadas. El de AIDA64 lleva solo las secciones de hardware (nada de usuarios, programas, historial ni
+envío y el programa lee ese límite) y los informes de batería (p12) y hardware (p17) en PDF, con las claves de
+producto tapadas. El de hardware lleva solo las secciones de hardware (nada de usuarios, programas, historial ni
 red del cliente), una hoja de resumen del equipo, índice con enlaces, marcadores y los datos en columnas. Los PDF los arma el propio programa (no depende de Edge). Un reenvío no repite las fotos que la
 página ya tiene (`pagina_subidos.json`), y lo que no se pudo mandar queda anotado en `pagina_registro.txt`. Si no hay internet queda en cola y se
 reintenta con el mismo envío (no duplica). En la revisión está el botón **ENVIAR A LA PÁGINA** para mandarlo de
@@ -115,7 +133,7 @@ hay varias memorias, pregunta cuál. También se puede arrastrar una carpeta enc
 
 ```
 py -m pip install nuitka pillow zstandard
-py construir_exe.py
+py construir_exe.py            (compila también los programas propios: necesita Rust; solo esos: --propias)
 py publicar.py
 ```
 

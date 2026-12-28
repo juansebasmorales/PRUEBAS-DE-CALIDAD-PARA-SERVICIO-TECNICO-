@@ -267,13 +267,13 @@ def armar_resultados(pasos: list[dict], lista: list[dict], aida_existe: bool) ->
         if programa == "aida":
             if not aida_existe:
                 continue
-            paso = {"nombre": "AIDA64", "estado": "OK", "detalle": "Informe AIDA64 adjunto", "fotos": []}
+            paso = {"nombre": "Informe de hardware", "estado": "OK", "detalle": "Informe de hardware adjunto", "fotos": []}
         elif "+" in programa:
             paso = _combinar([por_id[x] for x in programa.split("+") if x in por_id])
         else:
             paso = por_id.get(programa)
         if paso and programa == "discos" and len(paso.get("fotos", [])) >= 2:
-            # 'Salud de discos' toma CrystalDiskInfo (1.ª foto) y Hard Disk Sentinel (2.ª): cada una a su prueba
+            # 'Salud de discos' trae una foto por disco: la 1.ª va a una prueba y las demás a la otra
             paso = {**paso, "fotos": paso["fotos"][1:] if pid == "p02" else paso["fotos"][:1]}
         if not paso or paso.get("estado") not in A_PAGINA:
             continue  # pendiente o no se corrió: no se manda (se respeta lo que haya en la página)
@@ -388,7 +388,7 @@ def armar_archivos(carpeta: str, orden: str, origen: dict, datos: dict, limite: 
     from reporte import informe
     for pid, sufijo, nombre_pdf, titulo in (
             ("p12", "BATERIA", "informe-bateria.pdf", "Informe de batería (powercfg)"),
-            ("p17", "AIDA", "informe-aida64.pdf", "Informe AIDA64")):
+            ("p17", "AIDA", "informe-hardware.pdf", "Informe de hardware")):
         if pid not in origen:
             continue
         html = informe(carpeta, orden, sufijo)

@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 
 SIN_VENTANA = 0x08000000  # CREATE_NO_WINDOW
@@ -289,6 +290,23 @@ def crear_perfil_wifi(xml_path: str, ssid: str, clave: str, seguridad: str = "WP
     os.makedirs(os.path.dirname(xml_path), exist_ok=True)
     with open(xml_path, "w", encoding="utf-8") as fh:
         fh.write(contenido)
+
+
+def discos_propios(exe: str, timeout: int = 60) -> list[dict]:
+    """Estado de los discos con el programa propio (discos.exe --json). [] si no se pudo."""
+    ruta = os.path.join(tempfile.gettempdir(), f"pruebas_discos_{os.getpid()}.json")
+    try:
+        subprocess.run([exe, "--json", ruta], timeout=timeout, creationflags=0x08000000)
+        with open(ruta, encoding="utf-8") as fh:
+            datos = json.load(fh)["discos"]
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        return []
+    finally:
+        try:
+            os.remove(ruta)
+        except OSError:
+            pass
+    return [{**d, "temp": d["temperatura"], "malo": d["salud"] in ("Malo", "En riesgo"), "propio": True} for d in datos]
 
 
 def crystaldiskinfo(exe: str, timeout: int = 60) -> list[dict]:

@@ -190,7 +190,7 @@ def unir(carpeta: str, orden: str) -> str | None:
     y las fotos adentro (para enviarlo o subirlo sin perder nada). None si no hay checklist todavía.
     """
     partes = []
-    for nombre, sufijo in (("Checklist", "CHECKLIST"), ("Batería", "BATERIA"), ("AIDA64", "AIDA")):
+    for nombre, sufijo in (("Checklist", "CHECKLIST"), ("Batería", "BATERIA"), ("Hardware", "AIDA")):
         ruta = informe(carpeta, orden, sufijo)
         if not ruta:
             continue

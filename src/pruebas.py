@@ -30,7 +30,7 @@ import pagina_ui
 import reporte
 import ventanas as win
 
-VERSION = "23.0"
+VERSION = "24.0"
 
 if "__compiled__" in globals():
     BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -47,21 +47,53 @@ CONFIG_DEF = {
     "umbral_bateria": 60,         # % de salud mínimo para marcar la batería OK
     "estres": False,
     "herramientas": {
-        "teclado": ["keyboardtestutility_All\\keyboardtestutility.exe", "-T:1"],
-        "pantalla": ["IsMyLcdOK_All\\IsMyLcdOK.exe", "-8"],
-        "microfono": ["GRABACION\\AudioRecorder.exe"],
-        "sonido": ["PRUEBA DE SONIDO.mp4"],
-        "temperatura": ["HWMonitorPortable\\HWMonitorPortable.exe"],
-        "hdtune": ["HDTune_All_Eng\\HD Tune Pro 6.00\\HD Tune Pro.exe"],
+        # programas propios (código en src\\propias, en Rust)
+        "teclado": ["PROPIAS\\teclado.exe"],
+        "pantalla": ["PROPIAS\\pantalla.exe"],
+        "microfono": ["PROPIAS\\sonido.exe", "--mic"],
+        "sonido": ["PROPIAS\\sonido.exe"],
+        "temperatura": ["PROPIAS\\temperaturas.exe"],
+        "discos": ["PROPIAS\\discos.exe"],
+        "hdtune": ["PROPIAS\\discos.exe"],
+        "aida": ["PROPIAS\\informe.exe"],
+        "estres_cpu": ["PROPIAS\\estres.exe", "--cpu"],
+        "estres_ram": ["PROPIAS\\estres.exe", "--ram"],
+        "estres_gpu": ["PROPIAS\\estres.exe", "--gpu"],
+        "estres_vram": ["PROPIAS\\estres.exe", "--vram"],
+        # solo de reserva, si en la memoria no está la carpeta PROPIAS
         "cdi": ["CrystalDiskInfo_All\\DiskInfo64.exe"],
         "hdsentinel": ["HardDiskSentinel_All_Eng\\HDSentinel.exe"],
-        "aida": ["aida64_All\\AIDA64EngineerPortable.exe"],
-        "estres_cpu": ["p95\\prime95.exe"],
-        "estres_gpu": ["FurMark\\FurMark_GUI.exe"],
-        "estres_vram": ["OCCT\\OCCTPortable.exe"],
     },
 }
 
+# las de otros programas, como venían hasta la 23.0: un config.json que las tenga así pasa a las propias, y se usan si
+# falta la carpeta PROPIAS
+ANTERIORES = {
+    "teclado": ["keyboardtestutility_All\\keyboardtestutility.exe", "-T:1"],
+    "pantalla": ["IsMyLcdOK_All\\IsMyLcdOK.exe", "-8"],
+    "microfono": ["GRABACION\\AudioRecorder.exe"],
+    "sonido": ["PRUEBA DE SONIDO.mp4"],
+    "temperatura": ["HWMonitorPortable\\HWMonitorPortable.exe"],
+    "hdtune": ["HDTune_All_Eng\\HD Tune Pro 6.00\\HD Tune Pro.exe"],
+    "aida": ["aida64_All\\AIDA64EngineerPortable.exe"],
+    "estres_cpu": ["p95\\prime95.exe"],
+    "estres_gpu": ["FurMark\\FurMark_GUI.exe"],
+    "estres_vram": ["OCCT\\OCCTPortable.exe"],
+}
+# programa propio -> (cómo empieza el título de su ventana, argumento y archivo donde deja el resultado)
+PROPIAS = {
+    "teclado": ("Teclado", "--resultado", "teclado.json"),
+    "pantalla": ("Pantalla", "", ""),
+    "microfono": ("Micrófono", "", ""),
+    "sonido": ("Sonido", "", ""),
+    "temperatura": ("Temperaturas", "--resultado", "temperaturas.json"),
+    "discos": ("Discos", "", ""),
+    "hdtune": ("Velocidad de discos", "--prueba", "velocidad.json"),
+    "estres_cpu": ("Esfuerzo", "--resultado", "estres_cpu.json"),
+    "estres_ram": ("Esfuerzo", "--resultado", "estres_ram.json"),
+    "estres_gpu": ("Esfuerzo", "--resultado", "estres_gpu.json"),
+    "estres_vram": ("Esfuerzo", "--resultado", "estres_vram.json"),
+}
 HWMONITOR_EXES = {"hwmonitor_x64.exe", "hwmonitor_x32.exe", "hwmonitorportable.exe", "hwmonitor.exe"}
 # herramientas que muestran un aviso al abrir (evaluación, actualización) que se cierra solo antes de la foto
 AVISOS_AL_ABRIR = {"hdsentinel"}
@@ -76,7 +108,7 @@ def cargar_config() -> dict:
             usuario = json.load(fh)
         herr = usuario.pop("herramientas", {})
         cfg.update(usuario)
-        cfg["herramientas"].update(herr)
+        cfg["herramientas"].update({k: v for k, v in herr.items() if v != ANTERIORES.get(k)})
     except (OSError, ValueError):
         pass
     guardar_config(cfg)
@@ -506,7 +538,13 @@ class App:
             self.ui_async(self._refrescar_resumen)
 
         def cdi():
-            self.cdi = detectar.crystaldiskinfo(self._ruta("cdi"))
+            if os.path.isfile(os.path.join(os.environ.get("ProgramData", ""), "PRUEBAS_controlador.txt")) and \
+                    self._propia("temperatura") and not self._ventanas_de("temperatura"):
+                # el equipo se apagó con las temperaturas abiertas: se quita el controlador que quedó
+                subprocess.run([self._ruta("temperatura"), "--limpiar"], creationflags=0x08000000)
+            self.cdi = detectar.discos_propios(self._ruta("discos")) if self._propia("discos") else []
+            if not self.cdi:
+                self.cdi = detectar.crystaldiskinfo(self._ruta("cdi"))
             self.ev_cdi.set()
 
         def office():
@@ -518,9 +556,12 @@ class App:
             threading.Thread(target=f, daemon=True).start()
 
     def _ruta(self, clave: str) -> str:
+        clave = clave.split(":")[0]
         val = self.cfg["herramientas"].get(clave) or [""]
         r = val[0]
         r = r if os.path.isabs(r) or not r else os.path.join(HERR, r)
+        if clave in ANTERIORES and self._es_propia(r) and not os.path.isfile(r):
+            r = os.path.join(HERR, ANTERIORES[clave][0])
         if clave == "hdtune" and r:
             # el lanzador portable necesita App\AppInfo\Launcher\HD Tune Pro.ini; si se perdió al copiar la USB,
             # se abre el programa directamente
@@ -531,9 +572,36 @@ class App:
                 return directo
         return r
 
+    @staticmethod
+    def _es_propia(ruta: str) -> bool:
+        return os.path.normcase(ruta).startswith(os.path.normcase(os.path.join(HERR, "PROPIAS") + os.sep))
+
+    def _propia(self, clave: str) -> bool:
+        """La prueba usa un programa propio y está en la memoria."""
+        r = self._ruta(clave)
+        return self._es_propia(r) and os.path.isfile(r)
+
+    def _suyas(self, destino: str, hwnds) -> list[int]:
+        """Un mismo programa propio sirve para varias pruebas (discos / velocidad): se separan por el título."""
+        if self._es_de_windows(destino) or not self._propia(destino):
+            return list(hwnds)
+        titulo = PROPIAS.get(destino.split(":")[0], ("",))[0] + " - PRUEBAS"
+        abiertas = win.ventanas()
+        return [h for h in hwnds if abiertas.get(h, "").startswith(titulo)]
+
+    def _resultado(self, clave: str) -> dict:
+        """Lo que dejó el programa propio en la carpeta de la orden ({} si todavía no hay nada)."""
+        try:
+            with open(os.path.join(self.carpeta, PROPIAS[clave][2]), encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            return {}
+
     def _exes_de(self, clave: str) -> set[str]:
         """Nombres de todos los .exe de la carpeta de una herramienta (el lanzador y el programa real)."""
         ruta = self._ruta(clave)
+        if self._es_propia(ruta):
+            return {os.path.basename(ruta).lower()}
         carpeta = os.path.dirname(ruta)
         while os.path.dirname(carpeta) != HERR and os.path.dirname(carpeta) != carpeta:
             carpeta = os.path.dirname(carpeta)  # sube hasta ProgramData\<herramienta>
@@ -543,7 +611,21 @@ class App:
         return res
 
     def _args(self, clave: str) -> list[str]:
-        return list((self.cfg["herramientas"].get(clave) or [""])[1:])
+        clave, _, disco = clave.partition(":")
+        if not self._propia(clave):
+            de = ANTERIORES if clave in ANTERIORES and self._es_propia(
+                os.path.join(HERR, (self.cfg["herramientas"].get(clave) or [""])[0])) else self.cfg["herramientas"]
+            return list((de.get(clave) or [""])[1:])
+        args = list(self.cfg["herramientas"][clave][1:])
+        _titulo, opcion, archivo = PROPIAS.get(clave, ("", "", ""))
+        if opcion and self.carpeta:
+            ruta = os.path.join(self.carpeta, archivo)
+            try:
+                os.remove(ruta)   # el de una pasada anterior no cuenta
+            except OSError:
+                pass
+            args += [opcion, ruta]
+        return args + (["--disco", disco] if disco else [])
 
     # ------------------------------------------------------------------ pantalla de inicio
     def _limpiar(self):
@@ -1045,7 +1127,7 @@ class App:
         self.lbl_estado.configure(text="Pruebas sueltas: elige una y pulsa PROBAR ESTA (o doble clic)")
 
     def _lanzar_informes(self, aida: bool = True):
-        """Informe de batería y AIDA64 en segundo plano (no necesitan al técnico)."""
+        """Informe de batería y de hardware en segundo plano (no necesitan al técnico)."""
         def bateria():
             self.bat = detectar.reporte_bateria(os.path.join(self.carpeta, f"{self.orden}_BATERIA.html"),
                                                 os.path.join(self.carpeta, "bateria.xml"))
@@ -1056,6 +1138,21 @@ class App:
             return
         aida = self._ruta("aida")
         destino = os.path.join(self.carpeta, f"{self.orden}_AIDA.html")
+        if self._propia("aida"):
+            if not reporte.informe(self.carpeta, self.orden, "AIDA"):
+                carpeta = self.carpeta
+
+                def informe():
+                    # se espera un momento a que Temperaturas esté midiendo: así el informe trae también la CPU
+                    fin = time.time() + 45
+                    while time.time() < fin and not os.path.isfile(os.path.join(carpeta, "temperaturas.json")):
+                        time.sleep(1)
+                    try:
+                        subprocess.run([aida, "--salida", destino], timeout=180)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                threading.Thread(target=informe, daemon=True).start()
+            return
         if os.path.isfile(aida) and not reporte.informe(self.carpeta, self.orden, "AIDA"):
             try:
                 subprocess.Popen([aida, "/R", destino, "/HTML", "/QUICK", "/SILENT", "/EXIT"],
@@ -1087,10 +1184,12 @@ class App:
     # ------------------------------------------------------------------ las pruebas
     def _armar_pasos(self) -> list[Paso]:
         P = Paso
+        temp, vel = self._propia("temperatura"), self._propia("hdtune")
         pasos = [
-            P("fondo_temp", "HWMonitor (registra máximos todo el recorrido)", herramienta="temperatura",
+            P("fondo_temp", "Temperaturas (registra máximos todo el recorrido)", herramienta="temperatura",
               tipo="fondo", en_reporte=False),
-            P("prep_hdtune", "HD Tune", tipo="preparar", herramienta="hdtune", en_reporte=False,
+            P("prep_hdtune", "Lectura y escritura del SSD", herramienta="hdtune", en_reporte=False,
+              tipo="fondo" if vel else "preparar",   # la propia arranca sola y mide mientras se hace lo demás
               texto="Pulsa START en la pestaña Benchmark y luego CONTINUAR. Sigue corriendo mientras haces "
                     "las demás pruebas."),
             P("teclado", "Teclado", "Presiona todas las teclas. Cuando estén todas marcadas pulsa OK.", "teclado"),
@@ -1122,19 +1221,26 @@ class App:
               evidencia=[("ms-settings:activation", 2.0)]),
             P("office", "Licencia de Office", auto=self._auto_office),
             P("discos", "Salud de discos (SMART)", auto=self._auto_discos,
-              evidencia=[("cdi", 2.0), ("hdsentinel", 5.0)]),
-            P("hdtune", "Rendimiento de disco (HD Tune)", "Revisa la gráfica: sin caídas a cero ni bloques "
-              "dañados.", "hdtune", tipo="revisar", ref="prep_hdtune"),
+              evidencia=[("discos", 2.0)] if self._propia("discos") else [("cdi", 2.0), ("hdsentinel", 5.0)]),
+            P("hdtune", "Lectura y escritura del SSD", "Se aprueba sola si no hay errores." if vel else
+              "Revisa la gráfica: sin caídas a cero ni bloques dañados.", "hdtune", tipo="revisar", ref="prep_hdtune",
+              auto=self._auto_velocidad if vel else None, poll=self._poll_velocidad if vel else None),
             P("bateria", "Salud de batería", auto=self._auto_bateria),
         ]
         if self.cfg.get("estres"):
             pasos += [
-                P("estres_cpu", "Estrés CPU (Prime95)", "Deja correr unos minutos y vigila la temperatura.",
-                  "estres_cpu"),
-                P("estres_gpu", "Estrés GPU núcleo (FurMark)", "Deja correr unos minutos sin artefactos.",
-                  "estres_gpu"),
-                P("estres_vram", "Estrés GPU memoria (OCCT)", "Prueba de VRAM sin errores.", "estres_vram"),
+                P("estres_cpu", "Esfuerzo del procesador", "Corre 5 minutos y se detiene sola.", "estres_cpu"),
+                P("estres_ram", "Memoria RAM", "Corre 5 minutos y se detiene sola.", "estres_ram"),
+                P("estres_gpu", "Esfuerzo de la tarjeta de video", "Corre 5 minutos y se detiene sola.", "estres_gpu"),
+                P("estres_vram", "Memoria de video", "Corre 5 minutos y se detiene sola.", "estres_vram"),
             ]
+            for p in pasos:
+                if p.id.startswith("estres_") and self._propia(p.id):
+                    p.poll = lambda clave=p.id: self._poll_estres(clave)
+        if temp:
+            pasos.append(P("temperatura", "Temperaturas", "Revisa las máximas de todo el recorrido y pulsa OK o FALLA.",
+                           "temperatura", tipo="revisar", ref="fondo_temp", poll=self._poll_temperaturas))
+            return pasos
         pasos.append(P("temperatura", "Temperatura CPU/GPU", "Revisa la columna Max de HWMonitor "
                        "(registró todo el recorrido). Al pulsar OK se dejan solo las temperaturas de CPU y GPU "
                        "y se toma la foto.",
@@ -1174,6 +1280,8 @@ class App:
         return f"{n}/{len(visibles)} · {paso.nombre.upper()}" if n else paso.nombre.upper()
 
     def _ejecutar(self, paso: Paso):
+        if paso.id == "prep_hdtune" and self._propia("hdtune") and self._auto_velocidad()[0]:
+            return   # sin SSD no hay nada que medir
         if paso.tipo == "fondo":
             hw = self._abrir(paso.herramienta)
             self.largas[paso.id] = hw or []
@@ -1181,10 +1289,13 @@ class App:
             def esconder():
                 # HWMonitor solo registra los máximos: se deja minimizado (a veces se vuelve a abrir al terminar
                 # de cargar, por eso se insiste unos segundos)
-                exes = self._exes_de(paso.herramienta) | HWMONITOR_EXES
+                exes = self._exes_de(paso.herramienta) | (HWMONITOR_EXES if paso.herramienta == "temperatura" else set())
                 fin = time.time() + 12
                 while time.time() < fin:
-                    propias = [h for h in win.ventanas() if win.exe_de(h) in exes and not win.es_aviso(h)]
+                    if self.largas.get(paso.id) is None:
+                        return   # ya se está revisando o se cerró
+                    propias = self._suyas(paso.herramienta, [h for h in win.ventanas() if win.exe_de(h) in exes
+                                                             and not win.es_aviso(h)])
                     if propias:
                         self.largas[paso.id] = propias   # su ventana real (no la de carga)
                     for h in propias:
@@ -1240,6 +1351,8 @@ class App:
         if estado == "TERMINAR":
             self.cancelar = True
             return
+        if paso.poll and paso.id in PROPIAS and self._propia(paso.id):
+            ultimo = paso.poll()[1]   # al cerrarse deja el resultado final
         if paso.poll and ultimo:
             detalle = ultimo
         self._guardar(paso, estado, detalle, comentario, fotos)
@@ -1318,7 +1431,8 @@ class App:
                 # salir o ya estuviera abierta, y se cierran sus avisos (cuenta regresiva de evaluación, 'Close')
                 principales = win.esperar_sin_avisos(self._exes_de(destino),
                                                      timeout=30 if destino in AVISOS_AL_ABRIR else 25)
-                nuevas = list(dict.fromkeys(nuevas + principales))
+                principales = self._suyas(destino, principales)   # la de velocidad puede estar midiendo: no se toca
+                nuevas = list(dict.fromkeys(self._suyas(destino, nuevas) + principales))
                 visibles = [h for h in principales if win.existe(h) and not win.es_aviso(h)]
             else:
                 visibles = nuevas
@@ -1481,19 +1595,19 @@ class App:
         if not ruta or not ruta.lower().endswith(".exe") or not os.path.isfile(ruta):
             return []
         exes = self._exes_de(destino)
-        return [h for h in win.ventanas() if win.exe_de(h) in exes and not win.es_aviso(h)]
+        return self._suyas(destino, [h for h in win.ventanas() if win.exe_de(h) in exes and not win.es_aviso(h)])
 
     def _abrir(self, destino: str) -> list[int] | None:
         """Abre la herramienta y devuelve sus ventanas nuevas (None si no está instalada)."""
         ya = self._ventanas_de(destino)
         if ya:
             return ya   # ya estaba abierta (HD Tune, HWMonitor...): se usa esa, no se abre otra
-        if destino == "temperatura":
+        if destino == "temperatura" and not self._propia(destino):
             self._preparar_hwmonitor()
         antes = set(win.ventanas())
         if not self._lanzar(destino):
             return None
-        if destino == "temperatura":
+        if destino == "temperatura" and not self._propia(destino):
             # si aun así sale el aviso de actualización, se le da 'Continuar' solo
             threading.Thread(target=win.auto_continuar, args=(HWMONITOR_EXES, 40), daemon=True).start()
         return win.esperar_nuevas(antes, timeout=20)
@@ -1647,9 +1761,90 @@ class App:
         self.ev_office.wait(90)
         return self.office.get("resultado") or "FALLA", self.office.get("texto", "No se pudo consultar")
 
+    def _auto_velocidad(self):
+        """La lectura y escritura es solo para SSD: si el equipo no tiene, no aplica."""
+        self.ev_cdi.wait(60)
+        internos = [d for d in self.cdi if d.get("propio") and d["bus"] != "USB"]
+        if internos and all(d["tipo"] == "HDD" for d in internos):
+            return "N/A", "Solo tiene HDD: la prueba de lectura y escritura es para SSD"
+        return None, ""
+
+    def _poll_velocidad(self):
+        """Lee lo que midió el programa propio de discos. Se aprueba sola si terminó y no hubo errores."""
+        discos = self._resultado("hdtune").get("discos")
+        if discos is None:
+            return False, "Midiendo lectura y escritura del SSD..."
+        if not discos:
+            return False, "⚠ No se encontró ningún SSD interno"
+        partes, bien = [], True
+        for d in discos:
+            lee, escribe = d.get("lectura"), d.get("escritura")
+            t = f"{d['tipo']} {d['modelo']}: "
+            t += f"lee {lee:.0f} y escribe {escribe:.0f} MB/s" if lee and escribe else \
+                (f"lee {d['promedio']:.0f} MB/s" if d.get("promedio") else "sin medir")
+            if d.get("errores"):
+                t += f", ⚠ {d['errores']} ERRORES"
+            t += "".join(f" ({a})" for a in d.get("avisos") or [])
+            # muy por debajo de lo normal para su tipo: lo decide el técnico
+            lento = (d.get("promedio") or lee or 0) < 150
+            if lento and d.get("hecha"):
+                t += ", ⚠ MUY LENTO"
+            bien = bien and bool(d.get("hecha")) and not d.get("errores") and not lento and not d.get("avisos")
+            partes.append(t)
+        return bien, " · ".join(partes)
+
+    def _poll_temperaturas(self):
+        """Máximas de todo el recorrido. No se aprueba sola: lo normal depende del equipo y de lo que se le hizo."""
+        r = self._resultado("temperatura")
+        if not r:
+            return False, "Leyendo sensores..."
+        partes = []
+        for clave, nombre in (("cpu_max", "Procesador"), ("gpu_max", "Video"), ("disco_max", "Discos")):
+            if r.get(clave) is not None:
+                partes.append(f"{nombre} {r[clave]:.0f} °C")
+        t = "Máximas: " + " · ".join(partes) if partes else "⚠ Sin sensores que se puedan leer"
+        if r.get("frenado"):
+            t += " · ⚠ SE FRENÓ POR CALOR"
+        return False, t + "".join(f" · {n}" for n in r.get("notas") or [])
+
+    def _poll_estres(self, clave: str):
+        r = self._resultado(clave)
+        if not r:
+            return False, "Corriendo: se detiene sola a los 5 minutos."
+        t = f"{r['errores']} errores en {r['segundos'] // 60}:{r['segundos'] % 60:02d}"
+        if r.get("cpu_max"):
+            t += f" · procesador máx. {r['cpu_max']:.0f} °C"
+        if r.get("gpu_max"):
+            t += f" · video máx. {r['gpu_max']:.0f} °C"
+        if r.get("frenado"):
+            t += " · se frenó por calor"
+        bien = r["errores"] == 0 and r["fin"] == "Terminó el tiempo"
+        return bien, t if bien else f"⚠ {t} · {r['fin']}"
+
+    def _discos_propios(self):
+        """Resultado del programa propio, disco por disco, y una foto del estado de cada uno (hasta 3)."""
+        lineas, peor = [], "OK"
+        internos = [d for d in self.cdi if d["bus"] != "USB"]
+        for d in internos:
+            t = f"{d['tipo']} {d['modelo']} {d['gb']} GB: {d['salud']}"
+            t += f" {d['porcentaje']} %" if d["porcentaje"] is not None else ""
+            t += f", {d['horas']} h" if d.get("horas") is not None else ""
+            t += f" ({'; '.join(d['motivos'])})" if d["motivos"] else ""
+            lineas.append(t)
+            if d["malo"]:
+                peor = "FALLA"
+        paso = next((p for p in self.pasos if p.id == "discos"), None)
+        if paso:
+            paso.evidencia = [(f"discos:{n}", 2.0) for n in range(1, min(len(internos), 3) + 1)]
+        if any(d["salud"] == "Sin dato" for d in internos) and peor == "OK":
+            return None, "⚠ " + " · ".join(lineas)   # no se pudo leer alguno: lo decide el técnico
+        return peor, " · ".join(lineas)
+
     def _auto_discos(self):
         self.ev_hw.wait(60)
         self.ev_cdi.wait(60)
+        if any(d.get("propio") and d["bus"] != "USB" for d in self.cdi):
+            return self._discos_propios()
         lineas, peor = [], "OK"
         internos = [d for d in self.hw.get("discos", []) if str(d.get("bus")).upper() != "USB"]
         for d in internos:
@@ -1733,7 +1928,7 @@ class App:
         if not en_curso:
             tk.Label(self.fila_reportes, text="Reportes:", font=("Segoe UI", 10, "bold"),
                      bg="#f4f5f7").pack(side="left", padx=(0, 8))
-            for texto, sufijo in (("Checklist", "CHECKLIST"), ("Batería", "BATERIA"), ("AIDA64", "AIDA")):
+            for texto, sufijo in (("Checklist", "CHECKLIST"), ("Batería", "BATERIA"), ("Hardware", "AIDA")):
                 tk.Button(self.fila_reportes, text=texto, font=("Segoe UI", 10), relief="flat", bg="#e3e6ea",
                           padx=10, command=lambda s=sufijo: self._abrir_reporte(s)).pack(side="left", padx=(0, 6))
             tk.Button(self.fila_reportes, text="Abrir carpeta", font=("Segoe UI", 10), relief="flat", bg="#e3e6ea",
@@ -1883,7 +2078,7 @@ class App:
                 "pasos": pasos,
                 "adjuntos": [(n, os.path.basename(r)) for n, r in (
                     ("Informe de batería", reporte.informe(self.carpeta, self.orden, "BATERIA")),
-                    ("Informe AIDA64", reporte.informe(self.carpeta, self.orden, "AIDA"))) if r]}
+                    ("Informe de hardware", reporte.informe(self.carpeta, self.orden, "AIDA"))) if r]}
 
     def _abrir_reporte(self, sufijo: str):
         ruta = reporte.informe(self.carpeta, self.orden, sufijo) or \
@@ -1893,8 +2088,8 @@ class App:
         if os.path.isfile(ruta):
             os.startfile(ruta)
         elif sufijo == "AIDA":
-            messagebox.showinfo("PRUEBAS", "El informe de AIDA64 todavía no está (tarda 1-2 minutos en segundo "
-                                "plano) o AIDA64 no está en ProgramData.", parent=self.root)
+            messagebox.showinfo("PRUEBAS", "El informe de hardware todavía no está (tarda cerca de un minuto en "\
+                                "segundo plano) o falta ProgramData\\PROPIAS.", parent=self.root)
         else:
             messagebox.showinfo("PRUEBAS", f"No se encontró {os.path.basename(ruta)}.", parent=self.root)
 
@@ -1904,7 +2099,7 @@ class App:
         if not ruta:
             messagebox.showinfo("PRUEBAS", "Todavía no hay checklist para unir.", parent=self.root)
             return
-        faltan = [n for n, s in (("batería", "BATERIA"), ("AIDA64", "AIDA"))
+        faltan = [n for n, s in (("batería", "BATERIA"), ("hardware", "AIDA"))
                   if not reporte.informe(self.carpeta, self.orden, s)]
         self.lbl_estado.configure(text=f"Reporte unido: {os.path.basename(ruta)}"
                                   + (f" (sin {', '.join(faltan)})" if faltan else ""))
@@ -1944,6 +2139,8 @@ class App:
         self.cancelar = True
         self.decidir("TERMINAR")
         self.ev_comentario.set()
+        for hwnds in self.largas.values():
+            win.cerrar(hwnds)   # Temperaturas quita su controlador al cerrarse
         self.root.destroy()
 
     def correr(self):

@@ -294,6 +294,8 @@ def cerrar_del_todo(hwnds, carpeta_herramientas: str, espera: float = 6.0) -> No
         return
     # se espera a que cierre solo (HD Tune tarda si estaba midiendo); forzarlo deja al lanzador portable
     # con el aviso 'did not close properly' la próxima vez
+    if any(os.path.basename(r).lower() in ("temperaturas.exe", "discos.exe") for r in procesos.values()):
+        espera = 40   # quitan su controlador / borran su archivo temporal antes de salir: no se fuerzan
     fin = time.time() + espera
     while time.time() < fin and any(_vivo(p) for p in procesos):
         time.sleep(0.3)
@@ -339,11 +341,33 @@ user32.SetWindowPos.argtypes = [wt.HWND, ctypes.c_ssize_t, ctypes.c_int, ctypes.
                                 wt.UINT]
 
 
+def a_la_principal(hwnd: int) -> None:
+    """Pasa la ventana a la pantalla principal si se abrió en otra (con dos monitores): es la que sale en la foto."""
+    if user32.MonitorFromWindow(wt.HWND(hwnd), 0) in (None, 0) or user32.IsIconic(hwnd):
+        return
+    r = wt.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    ancho, alto = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+    x, y = (r.left + r.right) // 2, (r.top + r.bottom) // 2
+    if 0 <= x < ancho and 0 <= y < alto:
+        return
+    grande = user32.IsZoomed(hwnd)
+    if grande:
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.GetWindowRect(hwnd, ctypes.byref(r))
+    w, h = r.right - r.left, r.bottom - r.top
+    user32.SetWindowPos(hwnd, 0, max(0, (ancho - w) // 2), max(0, (alto - h) // 4), 0, 0,
+                        0x0001 | 0x0004 | 0x0010)   # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+    if grande:
+        user32.ShowWindow(hwnd, SW_MAXIMIZE)
+
+
 def al_frente(hwnd: int, maximizar: bool = False) -> None:
     if not hwnd or not user32.IsWindow(hwnd):
         return
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, SW_RESTORE)
+    a_la_principal(hwnd)
     if maximizar:
         user32.ShowWindow(hwnd, SW_MAXIMIZE)
     fg = user32.GetForegroundWindow()

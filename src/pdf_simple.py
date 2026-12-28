@@ -242,6 +242,7 @@ SECCIONES_AIDA = [
     ("pci / pnp network", "Tarjetas de red (PCI / PnP Network)"),
     ("usb devices", "Dispositivos USB (USB Devices)"),
     ("input", "Teclado, mouse y touchpad (Input)"),
+    ("problemas", "Dispositivos con problemas de controlador"),   # solo el informe propio
 ]
 # filas que no se mandan aunque estén en una sección de hardware (datos del cliente o de su red)
 _FILA_PRIVADA = re.compile(r"user name|logon domain|computer name|registered (owner|organization)|product (key|id)|"
@@ -368,7 +369,7 @@ def aida_pdf(titulo: str, html: str, ruta: str) -> str:
                 continue
             campo, valor = item[1].strip(), item[2]
             for k, (patron, nombre) in enumerate(_RESUMEN):
-                if re.search(patron, campo, re.I):
+                if campo == nombre or re.search(patron, campo, re.I):   # el informe propio ya trae el nombre en español
                     if nombre == "Red":
                         if _RED_VIRTUAL.search(valor):
                             break
