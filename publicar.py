@@ -13,15 +13,19 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import html
 import json
 import os
 import re
 import shutil
 import sys
 import time
+import urllib.request
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DRIVE = r"Z:\Mi unidad\PRUEBASv2"
+CARPETA_PUBLICA = "1fejlqjQvjjj25r3wRuCCRbNJX2Ad-c74"   # la misma de ACTUALIZAR.bat
+ESPERA = 15 * 60
 CACHE = os.path.join(APP_DIR, "build", "hash_cache.json")
 PUBLICADO = os.path.join(APP_DIR, "build", "publicado.json")
 
@@ -32,6 +36,7 @@ EXCLUIR = [
     "config.json", "version.json", ".actualizacion_cache.json", ".gitignore", ".gitattributes", "desktop.ini",
     "PRUEBAS*_viejo*.exe", "LEVANTAMIENTO*_viejo*.exe", "*.viejo", "*.descarga", "ACTUALIZAR.nuevo", "PRUEBAS v21.BAT", "PROMPT_PAGINA*.md",
     "ProgramData/WIFI.xml",
+    "ProgramData/PROPIAS32/*",      # Google los toma por virus (Defender no) y los bloquea: van a la memoria copiados a mano
     "ProgramData/HardDiskSentinel_All_Eng/HDSData/*", "ProgramData/HardDiskSentinel_All_Eng/*.ini",
     "ProgramData/CrystalDiskInfo_All/Smart/*", "ProgramData/CrystalDiskInfo_All/DiskInfo.txt",
     "ProgramData/CrystalDiskInfo_All/DiskInfo.ini",
@@ -89,6 +94,46 @@ def sha256(ruta: str, cache: dict, rel: str) -> str:
 def version() -> str:
     with open(os.path.join(APP_DIR, "src", "pruebas.py"), encoding="utf-8") as fh:
         return re.search(r'^VERSION = "([^"]+)"', fh.read(), re.M).group(1)
+
+
+def _leer(url: str) -> bytes:
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "PRUEBAS"}), timeout=120) as r:
+        return r.read()
+
+
+def sin_subir(rels: list[str], manifiesto: dict) -> list[str]:
+    """Los que todavía no se pueden bajar de la carpeta pública, tal como lo hace ACTUALIZAR.bat."""
+    listados: dict[str, dict[str, str]] = {}
+
+    def listar(i: str) -> dict[str, str]:
+        if i not in listados:
+            pag = _leer(f"https://drive.google.com/embeddedfolderview?id={i}").decode("utf-8", "replace")
+            listados[i] = {html.unescape(n): k for k, n in re.findall(
+                r'<div class="flip-entry" id="entry-([^"]+)"[\s\S]*?<div class="flip-entry-title">([^<]*)</div>', pag)}
+        return listados[i]
+
+    faltan = []
+    for rel in rels:
+        try:
+            i = CARPETA_PUBLICA
+            for parte in rel.split("/"):
+                i = listar(i)[parte]
+            datos = _leer(f"https://drive.usercontent.google.com/download?id={i}&export=download&confirm=t")
+            if hashlib.sha256(datos).hexdigest().upper() != manifiesto["archivos"][rel]["sha256"]:
+                faltan.append(rel)
+        except (OSError, KeyError):
+            faltan.append(rel)
+    return faltan
+
+
+def esperar_subida(rels: list[str], manifiesto: dict) -> list[str]:
+    fin = time.time() + ESPERA
+    while True:
+        rels = sin_subir(rels, manifiesto)
+        if not rels or time.time() > fin:
+            return rels
+        print(f"  Drive todavía está subiendo {len(rels)} archivo(s)...")
+        time.sleep(20)
 
 
 def main() -> int:
@@ -160,12 +205,22 @@ def main() -> int:
         destino = os.path.join(DRIVE, rel.replace("/", os.sep))
         os.makedirs(os.path.dirname(destino), exist_ok=True)
         shutil.copy2(origen, destino)
-        publicado[rel] = manifiesto["archivos"][rel]["sha256"]
+    # Drive a veces deja un archivo sin subir y no avisa: si se anunciara la versión, las memorias darían error
+    faltan = esperar_subida(cambios, manifiesto)
+    for rel in cambios:
+        if rel not in faltan:
+            publicado[rel] = manifiesto["archivos"][rel]["sha256"]
+    guardar(PUBLICADO, publicado)
+    if faltan:
+        print("SIN PUBLICAR: Drive no ha subido estos archivos (la versión no se anunció). Vuelve a correr publicar.py:")
+        for rel in faltan:
+            print("  ", rel)
+        return 1
     # version.json al final: el actualizador solo ve la versión nueva cuando ya están todos los archivos
     with open(os.path.join(DRIVE, "version.json"), "w", encoding="utf-8") as fh:
         json.dump(manifiesto, fh, ensure_ascii=False, separators=(",", ":"))
     guardar(PUBLICADO, publicado)
-    print(f"LISTO: publicado en {DRIVE}. Drive lo sube en unos minutos (mira el ícono de Drive en la barra).")
+    print(f"LISTO: publicado en {DRIVE}. Comprobado: todo se puede bajar de la carpeta pública.")
     return 0
 
 

@@ -51,6 +51,8 @@ Las pruebas usan programas hechos en Rust (`src\propias`). Los de otras marcas s
 
 `PRUEBAS Windows 7.exe` y `LEVANTAMIENTO Windows 7.exe` son los mismos programas para equipos viejos (Windows 7 SP1, 8 y 10, también de
 32 bits). Usan la misma carpeta, `config.json`, `Informes` y `Levantamientos`; sus programas propios están en `ProgramData\PROPIAS32`.
+**Esa carpeta no baja con el actualizador**: Google Drive la marca como virus y la bloquea (Windows Defender no encuentra nada). Se
+copia a mano a la memoria desde el PC donde se compila.
 En Windows 10 y 11 de 64 bits se usan los normales.
 
 - **Temperatura del procesador**: PawnIO es solo de 64 bits. PRUEBAS abre HWMonitor; LEVANTAMIENTO la deja sin dato (sí mide discos y video
