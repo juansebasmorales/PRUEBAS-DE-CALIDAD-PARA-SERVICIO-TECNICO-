@@ -1,0 +1,589 @@
+"""
+Levantamiento de equipos de una empresa con póliza: qué se detecta, cómo se califica, dónde se guarda, los reportes y
+el envío a la página. Sin ventanas (la ventana está en levantamiento.py).
+
+    Levantamientos\\<Empresa>\\empresa.json           nombre y enlace con el cliente de la página
+    Levantamientos\\<Empresa>\\equipos\\<clave>.json    la ficha de cada equipo (se actualiza si se vuelve a levantar)
+    Levantamientos\\<Empresa>\\fichas\\<clave>.pdf      la misma ficha para imprimir
+    Levantamientos\\<Empresa>\\Reporte <Empresa>.pdf  e  Inventario <Empresa>.csv
+
+No se guardan ni se mandan: claves de Windows u Office, usuarios, correos, IP, archivos ni capturas de pantalla.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import re
+import tempfile
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+import detectar
+import pagina
+import pdf_simple
+import programas
+
+PROGRAMA = "LEVANTAMIENTO"
+TIPOS = ("Portátil", "Escritorio", "Todo en uno", "Mini PC", "Tableta", "Servidor", "Otro")
+ESTADOS_FISICOS = ("Bueno", "Regular", "Malo")
+# revisión que hace el técnico: (id, nombre, programa propio que la prueba o "")
+REVISION = (("pantalla", "Pantalla", "pantalla"), ("teclado", "Teclado", "teclado"),
+            ("mouse", "Mouse / touchpad", ""), ("sonido", "Sonido", "sonido"),
+            ("red", "Internet / red", ""), ("cargador", "Cargador / cable", ""))
+RESPUESTAS = ("Sin revisar", "Bien", "Falla", "No tiene")
+FICHA = (("codigo", "Código o placa de inventario"), ("sede", "Sede"), ("area", "Área"),
+         ("responsable", "Responsable o puesto"), ("nombre_red", "Nombre del equipo en la red"),
+         ("tipo", "Tipo de equipo"), ("estado_fisico", "Estado físico"), ("observaciones", "Observaciones"))
+
+_PS_EXTRA = r"""
+$ErrorActionPreference='SilentlyContinue'
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$r=[ordered]@{}
+$cs=Get-CimInstance Win32_ComputerSystem
+$os=Get-CimInstance Win32_OperatingSystem
+$r.nombre_red="$env:COMPUTERNAME"
+$r.en_dominio=[bool]$cs.PartOfDomain
+$r.chasis=[int](@(Get-CimInstance Win32_SystemEnclosure)[0].ChassisTypes[0])
+$r.uuid="$((Get-CimInstance Win32_ComputerSystemProduct).UUID)"
+$p=Get-CimInstance Win32_BaseBoard | select -First 1
+$r.placa="$($p.Manufacturer) $($p.Product)".Trim()
+$r.placa_serie="$($p.SerialNumber)".Trim()
+$m=@(Get-CimInstance Win32_PhysicalMemory)
+$r.ram_gb=[math]::Round((($m | Measure-Object Capacity -Sum).Sum)/1GB)
+$r.ram_modulos=$m.Count
+$r.ram_ranuras=[int](@(Get-CimInstance Win32_PhysicalMemoryArray) | Measure-Object MemoryDevices -Sum).Sum
+$r.servidor=($os.ProductType -ne 1)
+$r.compilacion=[int]$os.BuildNumber
+$r.edicion="$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').EditionID)"
+$r.version_windows="$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').DisplayVersion)"
+$r.instalado=if($os.InstallDate){$os.InstallDate.ToString('yyyy-MM-dd')}else{''}
+$h=Get-HotFix | ? { $_.InstalledOn } | sort InstalledOn -Descending | select -First 1
+$r.ultima_actualizacion=if($h){$h.InstalledOn.ToString('yyyy-MM-dd')}else{''}
+$c=Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"
+$r.sistema_gb=[math]::Round($c.Size/1GB); $r.sistema_libre_gb=[math]::Round($c.FreeSpace/1GB)
+$r.antivirus=@(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct | % { [ordered]@{nombre="$($_.displayName)"; estado=[int]$_.productState} })
+$t=Get-CimInstance -Namespace root/cimv2/Security/MicrosoftTpm -ClassName Win32_Tpm
+$r.tpm=if($t){("$($t.SpecVersion)" -split ',')[0].Trim()}else{''}
+$b=Get-CimInstance -Namespace root/cimv2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume -Filter "DriveLetter='$env:SystemDrive'"
+$r.cifrado=if($b){[int]$b.ProtectionStatus}else{-1}
+$txt={ param($a) (-join ($a | ? { $_ } | % { [char]$_ })).Trim() }
+$r.monitores=@(Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorID | % { [ordered]@{marca=(& $txt $_.ManufacturerName); modelo=(& $txt $_.UserFriendlyName); serie=(& $txt $_.SerialNumberID); ano=[int]$_.YearOfManufacture} })
+$r.impresoras=@(Get-CimInstance Win32_Printer | ? { $_.PortName -notmatch '^(PORTPROMPT|nul|SHRFAX|FILE|XPSPort|Microsoft)' -and "$($_.Name) $($_.DriverName)" -notmatch 'PDF|XPS|OneNote|Fax|AnyDesk|Send To' } | % { "$($_.DriverName)" } | select -Unique)
+$r | ConvertTo-Json -Depth 4 -Compress
+"""
+
+
+# ------------------------------------------------------------------------------------------- detección
+def tipo_de_chasis(n: int, servidor: bool, bateria: bool) -> str:
+    if servidor:
+        return "Servidor"
+    for tipo, codigos in (("Portátil", (8, 9, 10, 14, 31, 32)), ("Todo en uno", (13,)), ("Mini PC", (35, 36)),
+                          ("Tableta", (30,)), ("Servidor", (17, 23, 28)), ("Escritorio", (3, 4, 5, 6, 7, 15, 16))):
+        if n in codigos:
+            return tipo
+    return "Portátil" if bateria else "Escritorio"
+
+
+def antivirus_activo(estado: int) -> bool:
+    """productState del Centro de seguridad: el segundo byte dice si está encendido."""
+    return (estado >> 8) & 0xFF in (0x10, 0x11)
+
+
+def _bateria() -> dict:
+    """Salud de la batería. El informe de Windows trae el historial de uso: se lee en una carpeta temporal y se borra."""
+    with tempfile.TemporaryDirectory(prefix="levantamiento_") as d:
+        r = detectar.reporte_bateria(os.path.join(d, "b.html"), os.path.join(d, "b.xml"))
+    b = (r.get("baterias") or [{}])[0]
+    return {k: b.get(k) for k in ("salud", "diseno_mwh", "actual_mwh", "ciclos")} if b else {}
+
+
+def detectar_equipo(discos_exe: str, aviso=lambda txt: None) -> dict:
+    """Todo lo que se puede saber del equipo sin tocar nada (solo lectura)."""
+    aviso("Leyendo el equipo, los programas y las licencias...")
+    with ThreadPoolExecutor(3) as p:
+        # las de licencias van una tras otra: dos a la vez y Windows devuelve una vacía (parecería sin activar)
+        t = [p.submit(f) for f in (detectar.hardware, lambda: detectar.powershell(_PS_EXTRA),
+                                   lambda: (detectar.licencia(), detectar.office(), programas.leer()))]
+        hw, x, (lic, ofi, sw) = (f.result() for f in t)
+    if ofi.get("cuenta") and not ofi.get("activado"):
+        programas.office_por_cuenta(sw)
+    try:
+        x = json.loads(x or "{}")
+    except ValueError:
+        x = {}
+    for k in ("antivirus", "monitores", "impresoras"):
+        x[k] = detectar._lista(x.get(k))
+    tipo = tipo_de_chasis(x.get("chasis") or 0, bool(x.get("servidor")), bool(hw.get("bateria")))
+    aviso("Revisando los discos...")
+    propios = detectar.discos_propios(discos_exe) if os.path.isfile(discos_exe) else []
+    nombres = {"Healthy": "Bueno", "Warning": "En riesgo", "Unhealthy": "Malo"}
+    if propios:
+        for d in propios:   # sin administrador no se lee el SMART de los SATA: vale lo que diga Windows
+            if d["salud"] == "Sin dato":
+                w = next((w for w in hw["discos"] if w.get("modelo") == d["modelo"]), {})
+                d["salud"] = nombres.get(w.get("salud", ""), "Sin dato")
+        discos = [{"modelo": d["modelo"], "gb": d["gb"], "tipo": d["tipo"], "bus": d["bus"],
+                   "unidades": d.get("unidades", ""), "salud": d["salud"], "vida": d.get("porcentaje"),
+                   "horas": d.get("horas"), "temperatura": d.get("temperatura"),
+                   "motivos": d.get("motivos") or []} for d in propios if d["bus"] not in ("USB", "Otro")]
+    else:
+        discos = [{"modelo": d.get("modelo", ""), "gb": d.get("gb"), "tipo": d.get("tipo", ""), "bus": d.get("bus", ""),
+                   "unidades": "", "salud": nombres.get(d.get("salud", ""), "Sin dato"), "vida": None,
+                   "horas": d.get("horas"), "temperatura": d.get("temp"), "motivos": []}
+                  for d in hw["discos"] if d.get("bus") not in ("USB", "Spaces")]
+    bateria = {}
+    if tipo in ("Portátil", "Tableta") and hw.get("bateria"):
+        aviso("Revisando la batería...")
+        bateria = _bateria()
+    uid = str(x.get("uuid") or "").upper()
+    if re.fullmatch(r"[0F-]*|03000200-0400-0500-0006-000700080009", uid):
+        uid = ""   # relleno de fábrica: se repite entre equipos distintos
+    pserie = x.get("placa_serie") or ""
+    base = uid or ("" if pagina.RELLENO.match(pserie) else f"{x.get('placa')}|{pserie}")
+    return {
+        "marca": hw.get("fabricante", ""), "modelo": hw.get("modelo", ""), "serie": pagina.serie_del_equipo(hw),
+        # identifica la placa sin mandar el UUID: sirve para no repetir equipos armados, que no tienen serie
+        "huella": hashlib.sha256(base.encode()).hexdigest()[:32] if base else "",
+        "tipo": tipo, "nombre_red": x.get("nombre_red", ""), "en_dominio": bool(x.get("en_dominio")),
+        "placa": x.get("placa", ""), "bios": hw.get("bios", ""), "procesador": hw.get("cpu", ""),
+        "ram": {"gb": x.get("ram_gb") or 0, "modulos": x.get("ram_modulos") or 0, "ranuras": x.get("ram_ranuras") or 0,
+                "detalle": hw.get("ram", "")},
+        "video": [str(g) for g in hw["gpu"] if g], "discos": discos,
+        "disco_sistema": {"gb": x.get("sistema_gb") or 0, "libre_gb": x.get("sistema_libre_gb") or 0},
+        "bateria": bateria,
+        "windows": {"nombre": hw.get("sistema", ""), "version": x.get("version_windows", ""),
+                    "compilacion": x.get("compilacion") or 0, "edicion": x.get("edicion", ""),
+                    "servidor": bool(x.get("servidor")), "activado": lic.get("estado") == 1,
+                    "licencia": lic["texto"], "instalado": x.get("instalado", ""),
+                    "ultima_actualizacion": x.get("ultima_actualizacion", "")},
+        "office": {"resultado": ofi["resultado"], "texto": ofi["texto"]},
+        "seguridad": {"antivirus": [{"nombre": a.get("nombre", ""), "activo": antivirus_activo(a.get("estado") or 0)}
+                                    for a in x["antivirus"]],
+                      "tpm": x.get("tpm", ""),
+                      "cifrado": {0: "No", 1: "Sí"}.get(x.get("cifrado"), "Sin dato")},
+        "software": sw,
+        "red": {"cable": [r.get("nombre", "") for r in hw["ethernet"]], "wifi": [r.get("nombre", "") for r in hw["wifi"]]},
+        "monitores": x["monitores"], "impresoras": [str(i) for i in x["impresoras"]],
+        "controladores_error": [str(d.get("nombre", "")) for d in hw["dispositivos_error"]
+                                if d.get("codigo") not in (22, 45)],   # 22: desactivado a propósito, 45: desconectado
+    }
+
+
+# ------------------------------------------------------------------------------------------- calificación
+def evaluar(eq: dict, revision: dict, fisico: str = "", umbral_bateria: int = 60) -> tuple[str, list[dict]]:
+    """
+    -> ('Bueno' | 'Requiere atención' | 'Crítico', hallazgos). Cada hallazgo: {nivel, texto, accion}, con nivel
+    'critico', 'atencion' o 'sugerencia' (las sugerencias no bajan la calificación).
+    """
+    h: list[dict] = []
+
+    def nota(nivel, texto, accion):
+        h.append({"nivel": nivel, "texto": texto, "accion": accion})
+
+    for d in eq.get("discos", []):
+        nombre = f"{d['tipo']} {d['modelo']}".strip()
+        if d["salud"] in ("Malo", "En riesgo"):
+            motivo = f" ({'; '.join(d['motivos'])})" if d.get("motivos") else ""
+            nota("critico", f"Disco en mal estado: {nombre}{motivo}", "Hacer copia de seguridad ya y cambiar el disco")
+        elif d["salud"] not in ("Bueno", "Sin dato"):
+            nota("atencion", f"Disco con salud «{d['salud']}»: {nombre}", "Vigilar y tener copia de seguridad")
+        if isinstance(d.get("vida"), (int, float)) and d["vida"] <= 20 and d["salud"] == "Bueno":
+            nota("atencion", f"Al SSD {d['modelo']} le queda {d['vida']} % de vida", "Programar el cambio del SSD")
+        if d["tipo"] == "HDD" and "C:" in (d.get("unidades") or ""):
+            nota("sugerencia", "Windows está en un disco mecánico (HDD)", "Cambiar a SSD: es lo que más acelera el equipo")
+    ds = eq.get("disco_sistema") or {}
+    if ds.get("gb") and ds.get("libre_gb", 0) / ds["gb"] < 0.10:
+        nota("atencion", f"Disco de Windows casi lleno: {ds['libre_gb']} GB libres de {ds['gb']}",
+             "Liberar espacio o ampliar el disco")
+    ram = eq.get("ram") or {}
+    if 0 < ram.get("gb", 0) < 8:
+        libre = ram.get("ranuras", 0) > ram.get("modulos", 0)
+        nota("sugerencia", f"Memoria RAM justa: {ram['gb']} GB" + (" (la BIOS informa ranura libre)" if libre else ""),
+             "Ampliar a 8 GB o más")
+    salud = (eq.get("bateria") or {}).get("salud")
+    if salud is not None and salud < umbral_bateria:
+        nota("atencion", f"Batería gastada: {salud} % de salud", "Cambiar la batería")
+    w = eq.get("windows") or {}
+    comp, edicion = w.get("compilacion") or 0, (w.get("edicion") or "").upper()
+    if comp and not w.get("servidor"):
+        if comp < 10240:
+            nota("atencion", f"{w.get('nombre', 'Windows')} ya no tiene soporte de Microsoft", "Actualizar Windows o el equipo")
+        elif comp < 22000 and not re.search(r"(ENTERPRISE|IOTENTERPRISE)S", edicion):   # las LTSC duran más
+            nota("atencion", "Windows 10: el soporte normal de Microsoft terminó el 14/10/2025",
+                 "Revisar si el equipo admite Windows 11")
+    if w and not w.get("activado"):
+        nota("atencion", f"Windows sin activar ({w.get('licencia') or 'sin dato'})", "Regularizar la licencia de Windows")
+    if (eq.get("office") or {}).get("resultado") == "FALLA":
+        nota("sugerencia", "No se pudo confirmar la activación de Office",
+             "Revisarla con la cuenta de quien usa el equipo")
+    av = (eq.get("seguridad") or {}).get("antivirus") or []
+    if av and not any(a["activo"] for a in av):
+        nota("atencion", "El antivirus está apagado", "Activar la protección")
+    elif not av and w and not w.get("servidor"):
+        nota("sugerencia", "Windows no informó ningún antivirus", "Comprobarlo a mano")
+    for nivel, texto, accion in programas.hallazgos(eq.get("software") or {}, bool(eq.get("en_dominio")),
+                                                    bool(w.get("servidor"))):
+        nota(nivel, texto, accion)
+    if eq.get("controladores_error"):
+        nota("atencion", "Controladores con error: " + ", ".join(eq["controladores_error"][:5]), "Instalar los controladores")
+    for k, nombre, _p in REVISION:
+        if revision.get(k) == "Falla":
+            nota("atencion", f"{nombre}: falla", f"Reparar o cambiar: {nombre.lower()}")
+    if fisico == "Malo":
+        nota("atencion", "Estado físico malo", "Evaluar reparación o cambio")
+    orden = {"critico": 0, "atencion": 1, "sugerencia": 2}
+    h.sort(key=lambda x: orden[x["nivel"]])
+    niveles = {x["nivel"] for x in h}
+    return ("Crítico" if "critico" in niveles else "Requiere atención" if "atencion" in niveles else "Bueno"), h
+
+
+# ------------------------------------------------------------------------------------------- carpetas
+def limpio(t: str) -> str:
+    """Nombre que sirve como carpeta o archivo de Windows."""
+    t = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", t or "")
+    t = re.sub(r"\s+", " ", t).strip(" .")[:60].strip(" .")
+    return f"{t}_" if re.fullmatch(r"(?i)con|prn|aux|nul|com\d|lpt\d", t) else t
+
+
+def _leer(ruta: str) -> dict:
+    return pagina._leer_json(ruta)
+
+
+def _escribir(ruta: str, datos: dict) -> None:
+    """Se escribe aparte y se cambia de una vez: si sacan la memoria a la mitad no se daña la ficha anterior."""
+    os.makedirs(os.path.dirname(ruta), exist_ok=True)
+    with open(ruta + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(datos, fh, ensure_ascii=False, indent=1)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(ruta + ".tmp", ruta)
+
+
+class Empresa:
+    def __init__(self, raiz: str, nombre: str):
+        self.nombre = limpio(nombre)
+        if not self.nombre:
+            raise ValueError("Escribe el nombre de la empresa")
+        self.carpeta = os.path.join(raiz, self.nombre)
+        self.datos = _leer(os.path.join(self.carpeta, "empresa.json"))
+
+    @property
+    def enlace(self) -> dict | None:
+        """El cliente de la página: {id, nombre, ...}"""
+        return self.datos.get("enlace")
+
+    def enlazar(self, cliente: dict) -> None:
+        cambia = (self.enlace or {}).get("id") != cliente["id"]
+        self.datos.update(nombre=self.nombre, enlace=cliente)
+        _escribir(os.path.join(self.carpeta, "empresa.json"), self.datos)
+        if cambia:   # lo que se hubiera mandado a otro cliente se vuelve a mandar a este
+            for f in self.fichas():
+                f["envio"] = nuevo_envio()
+                self._guardar_ficha(f)
+
+    def fichas(self) -> list[dict]:
+        d = os.path.join(self.carpeta, "equipos")
+        res = [_leer(os.path.join(d, n)) for n in sorted(os.listdir(d)) if n.endswith(".json")] if os.path.isdir(d) else []
+        return [f for f in res if f.get("clave")]
+
+    def buscar(self, eq: dict) -> dict | None:
+        """La ficha que ya tenga este equipo (misma serie; si no tiene serie, misma placa)."""
+        for f in self.fichas():
+            e = f["equipo"]
+            if eq["serie"] and e.get("serie"):
+                if eq["serie"].upper() == e["serie"].upper() and eq["marca"].upper() == e.get("marca", "").upper():
+                    return f
+            elif eq["huella"] and eq["huella"] == e.get("huella"):
+                return f
+        return None
+
+    def pendientes(self) -> list[dict]:
+        return [f for f in self.fichas() if (f.get("envio") or {}).get("estado") != "confirmado"]
+
+    def _guardar_ficha(self, f: dict) -> None:
+        _escribir(os.path.join(self.carpeta, "equipos", f["clave"] + ".json"), f)
+
+    def guardar(self, eq: dict, ficha: dict, revision: dict, tecnico: str, version: str, umbral: int = 60) -> dict:
+        """Guarda (o actualiza) el equipo y rehace su ficha en PDF."""
+        antes = self.buscar(eq)
+        otras = [f for f in self.fichas() if not antes or f["clave"] != antes["clave"]]
+        codigo = (ficha.get("codigo") or "").strip()
+        if codigo and any((f["ficha"].get("codigo") or "").strip().upper() == codigo.upper() for f in otras):
+            raise ValueError(f"El código «{codigo}» ya lo tiene otro equipo de esta empresa")
+        if not eq["serie"] and not eq["huella"] and not codigo:
+            raise ValueError("Este equipo no trae serie: ponle un código de inventario para poder identificarlo")
+        if antes:
+            clave = antes["clave"]
+        else:
+            base = clave = limpio(eq["serie"] or codigo or f"SIN-SERIE-{eq['huella'][:8]}").replace(" ", "-").upper()
+            usadas = {f["clave"] for f in otras}
+            n = 2
+            while clave in usadas:   # dos marcas con la misma serie
+                clave, n = f"{base}-{n}", n + 1
+        estado, hallazgos = evaluar(eq, revision, ficha.get("estado_fisico", ""), umbral)
+        f = {"clave": clave, "fecha": time.strftime("%Y-%m-%d %H:%M:%S"), "tecnico": tecnico, "version": version,
+             "equipo": eq, "ficha": {k: str(ficha.get(k) or "").strip() for k, _n in FICHA}, "revision": revision,
+             "calificacion": estado, "hallazgos": hallazgos, "envio": nuevo_envio()}
+        self._guardar_ficha(f)
+        ficha_pdf(self.nombre, f, os.path.join(self.carpeta, "fichas", clave + ".pdf"))
+        return f
+
+    def reportes(self) -> tuple[str, str]:
+        """Rehace el reporte general en PDF y el inventario para Excel."""
+        fichas = self.fichas()
+        pdf = os.path.join(self.carpeta, f"Reporte {self.nombre}.pdf")
+        tabla = os.path.join(self.carpeta, f"Inventario {self.nombre}.csv")
+        reporte_pdf(self.nombre, fichas, pdf)
+        inventario_csv(fichas, tabla)
+        programas_csv(fichas, os.path.join(self.carpeta, f"Programas {self.nombre}.csv"))
+        return pdf, tabla
+
+
+def nuevo_envio() -> dict:
+    return {"id": str(uuid.uuid4()), "estado": "pendiente"}
+
+
+def empresas(raiz: str) -> list[str]:
+    if not os.path.isdir(raiz):
+        return []
+    return sorted((n for n in os.listdir(raiz) if os.path.isdir(os.path.join(raiz, n))), key=str.lower)
+
+
+# ------------------------------------------------------------------------------------------- reportes
+_COLOR = {"Bueno": "verde", "Requiere atención": "azul", "Crítico": "rojo"}
+
+
+def nombre_equipo(f: dict) -> str:
+    e = f["equipo"]
+    return " ".join(x for x in (e.get("marca"), e.get("modelo")) if x) or "Equipo sin marca"
+
+
+def texto_disco(d: dict) -> str:
+    vida = f", {d['vida']} % de vida" if d.get("vida") is not None else ""
+    return f"{d['tipo']} {d['modelo']} {d['gb']} GB: {d['salud']}{vida}"
+
+
+def datos_equipo(eq: dict) -> list[tuple[str, str]]:
+    """Los datos detectados, listos para mostrar (ventana y PDF)."""
+    ram, w, ds, b, s = eq["ram"], eq["windows"], eq["disco_sistema"], eq["bateria"], eq["seguridad"]
+    filas = [("Equipo", " ".join(x for x in (eq["marca"], eq["modelo"]) if x)), ("Serie", eq["serie"] or "No la trae"),
+             ("Procesador", eq["procesador"]),
+             ("Memoria RAM", ram["detalle"] + (f" de {ram['ranuras']} ranuras" if ram["ranuras"] else "")),
+             ("Placa base", eq["placa"]), ("BIOS", eq["bios"]), ("Video", ", ".join(eq["video"]))]
+    filas += [("Disco", texto_disco(d)) for d in eq["discos"]]
+    if ds["gb"]:
+        filas.append(("Espacio de Windows", f"{ds['libre_gb']} GB libres de {ds['gb']}"))
+    if b.get("salud") is not None:
+        filas.append(("Batería", f"{b['salud']} % de salud"))
+    filas += [("Windows", f"{w['nombre']} {w['version']}".strip()), ("Licencia de Windows", w["licencia"]),
+              ("Última actualización", w["ultima_actualizacion"]), ("Office", eq["office"]["texto"]),
+              ("Antivirus", ", ".join(f"{a['nombre']} ({'activo' if a['activo'] else 'apagado'})" for a in s["antivirus"])
+               or "Sin dato"),
+              ("Firewall", (eq.get("software") or {}).get("cortafuegos", "")),
+              ("Disco cifrado", s["cifrado"]), ("TPM", s["tpm"] or "Sin dato"),
+              ("Red", ", ".join(eq["red"]["cable"] + eq["red"]["wifi"]))]
+    filas += [("Monitor", " ".join(str(x) for x in (m.get("marca"), m.get("modelo"),
+                                                    f"S/N {m['serie']}" if m.get("serie") not in ("", "0", None) else "") if x))
+              for m in eq["monitores"]]
+    filas += [("Impresora", i) for i in eq["impresoras"]]
+    return [(k, v) for k, v in filas if v]
+
+
+def ficha_pdf(empresa: str, f: dict, ruta: str) -> str:
+    os.makedirs(os.path.dirname(ruta), exist_ok=True)
+    doc = pdf_simple.Documento()
+    doc.escribir(f"FICHA DE EQUIPO - {empresa}", 14, True, "azul")
+    doc.escribir(f"Levantamiento: {f['fecha'][:16]}    Técnico: {f['tecnico'] or '-'}    Ficha: {f['clave']}", 8, color="gris")
+    doc.espacio(8)
+    doc.escribir(f"{nombre_equipo(f)}: {f['calificacion'].upper()}", 12, True, _COLOR[f["calificacion"]])
+    doc.espacio(8)
+    doc.barra("Ubicación")
+    for k, nombre in FICHA:
+        if f["ficha"].get(k):
+            doc.fila(nombre, f["ficha"][k], 9)
+    doc.espacio(10)
+    doc.barra("Datos del equipo")
+    for k, v in datos_equipo(f["equipo"]):
+        doc.fila(k, v, 9)
+    doc.espacio(10)
+    doc.barra("Revisión del técnico")
+    for k, nombre, _p in REVISION:
+        doc.fila(nombre, f["revision"].get(k) or RESPUESTAS[0], 9)
+    doc.espacio(10)
+    doc.barra("Hallazgos y recomendaciones")
+    _hallazgos(doc, f)
+    _software(doc, f["equipo"].get("software") or {})
+    return doc.guardar(ruta)
+
+
+def _software(doc, sw: dict) -> None:
+    lista = sw.get("programas") or []
+
+    def seccion():     # que el título no quede solo al final de la hoja
+        doc.nueva_pagina() if doc.y < 130 else doc.espacio(10)
+
+    if sw.get("licencias") or sw.get("windows_de_fabrica"):
+        seccion()
+        doc.barra("Licencias")
+        for x in sw.get("licencias") or []:
+            vence = f", vence en {x['vence_dias']} días" if x.get("vence_dias") else ""
+            doc.fila(x["producto"], f"{x['estado']} - {x['tipo']}{vence}", 8, ancho_campo=60)
+        doc.fila("La placa trae licencia de Windows de fábrica", "Sí" if sw.get("windows_de_fabrica") else "No", 8,
+                 ancho_campo=60)
+    pago = programas.de_pago(sw)
+    if pago:
+        seccion()
+        doc.barra("Programas que necesitan licencia (por confirmar)")
+        for p in pago:
+            doc.fila(p["nombre"], f"{p['uso']}: {p['licencia']}", 8, ancho_campo=60)
+    if lista:
+        seccion()
+        doc.barra(f"Programas instalados ({sum(1 for p in lista if not p['componente'])})")
+        for p in lista:
+            if not p["componente"]:
+                doc.fila(p["nombre"], "  ".join(v for v in (p["version"], p["editor"]) if v), 7, ancho_campo=66)
+        comp = [p["nombre"] for p in lista if p["componente"]]
+        if comp:
+            doc.espacio(6)
+            doc.escribir(f"Componentes y controladores ({len(comp)}): " + ", ".join(comp), 7, color="gris")
+    if sw.get("arranque"):
+        seccion()
+        doc.barra("Arrancan con Windows")
+        doc.escribir(", ".join(sw["arranque"]), 8)
+
+
+def _hallazgos(doc, f: dict) -> None:
+    if not f["hallazgos"]:
+        doc.escribir("Sin novedades.", 9)
+    for h in f["hallazgos"]:
+        marca, color = {"critico": ("CRÍTICO", "rojo"), "atencion": ("ATENCIÓN", "azul"),
+                        "sugerencia": ("SUGERENCIA", "gris")}[h["nivel"]]
+        doc.escribir(f"{marca}: {h['texto']}", 9, True, color)
+        doc.escribir(h["accion"], 9, sangria=12)
+
+
+def reporte_pdf(empresa: str, fichas: list[dict], ruta: str) -> str:
+    doc = pdf_simple.Documento()
+    doc.escribir("LEVANTAMIENTO DE EQUIPOS", 16, True, "azul")
+    doc.escribir(empresa, 13, True)
+    fechas = sorted(f["fecha"][:10] for f in fichas)
+    if fechas:
+        doc.escribir(f"Del {pagina.fecha_corta(fechas[0])} al {pagina.fecha_corta(fechas[-1])}", 9, color="gris")
+    doc.espacio(10)
+    doc.barra("Resumen")
+    doc.fila("Equipos levantados", str(len(fichas)), 10)
+    for estado in _COLOR:
+        doc.fila(estado, str(sum(1 for f in fichas if f["calificacion"] == estado)), 10)
+    tipos = {t: sum(1 for f in fichas if (f["ficha"].get("tipo") or f["equipo"]["tipo"]) == t) for t in TIPOS}
+    doc.fila("Por tipo", ", ".join(f"{t}: {n}" for t, n in tipos.items() if n) or "-", 10)
+    cuenta: dict[tuple, int] = {}
+    for f in fichas:
+        for k in {(p["nombre"], p["licencia"]) for p in programas.de_pago(f["equipo"].get("software") or {})}:
+            cuenta[k] = cuenta.get(k, 0) + 1
+    if cuenta:
+        doc.espacio(10)
+        doc.barra("Programas que necesitan licencia (por confirmar)")
+        for (nombre, revisar), n in sorted(cuenta.items(), key=lambda c: (-c[1], c[0])):
+            doc.fila(nombre, f"{n} equipo(s). {revisar}", 8, ancho_campo=60)
+    doc.espacio(10)
+    doc.barra("Equipos")
+    for n, f in enumerate(fichas, 1):
+        if doc.y < 150:
+            doc.nueva_pagina()
+        doc.espacio(5)
+        doc.escribir(f"{n}. {nombre_equipo(f)}: {f['calificacion']}", 10, True, _COLOR[f["calificacion"]])
+        x, e = f["ficha"], f["equipo"]
+        sitio = " / ".join(v for v in (x.get("sede"), x.get("area"), x.get("responsable")) if v)
+        doc.escribir("   ".join(v for v in (f"Código: {x['codigo']}" if x.get("codigo") else "",
+                                            f"Serie: {e['serie'] or 'no la trae'}", sitio) if v), 8, color="gris", sangria=12)
+        doc.escribir(f"{e['procesador']}, {e['ram']['gb']} GB de RAM, "
+                     + (", ".join(f"{d['tipo']} {d['gb']} GB" for d in e["discos"]) or "disco sin dato"), 8, sangria=12)
+        for h in f["hallazgos"]:
+            doc.escribir(f"- {h['texto']}. {h['accion']}.", 8, sangria=12,
+                         color="rojo" if h["nivel"] == "critico" else "negro")
+    return doc.guardar(ruta)
+
+
+def celda(v) -> str:
+    v = re.sub(r"\s+", " ", str(v if v is not None else ""))
+    return "'" + v if v[:1] in ("=", "+", "-", "@") else v   # Excel lo tomaría como fórmula
+
+
+def programas_csv(fichas: list[dict], ruta: str) -> str:
+    """Un renglón por programa y equipo: con los filtros de Excel se ve en cuáles está cada uno."""
+    with open(ruta, "w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.writer(fh, delimiter=";")
+        w.writerow(["Programa", "Versión", "Editor", "Instalado", "Uso", "Licencia por revisar", "Código", "Equipo", "Serie",
+                    "Área", "Responsable o puesto"])
+        for f in fichas:
+            e, x = f["equipo"], f["ficha"]
+            for p in (e.get("software") or {}).get("programas") or []:
+                w.writerow([celda(v) for v in (p["nombre"], p["version"], p["editor"], p["fecha"],
+                                               "Componente" if p["componente"] else p["uso"], p["licencia"], x.get("codigo"),
+                                               nombre_equipo(f), e["serie"], x.get("area"), x.get("responsable"))])
+    return ruta
+
+
+def inventario_csv(fichas: list[dict], ruta: str) -> str:
+    """Para Excel en español: punto y coma y UTF-8 con marca."""
+    with open(ruta, "w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.writer(fh, delimiter=";")
+        w.writerow(["Código", "Tipo", "Marca", "Modelo", "Serie", "Sede", "Área", "Responsable o puesto", "Nombre en la red",
+                    "Procesador", "RAM (GB)", "Discos", "Batería (%)", "Windows", "Licencia de Windows", "Office", "Antivirus",
+                    "Monitores", "Impresoras", "Estado físico", "Calificación", "Hallazgos", "Observaciones", "Técnico", "Fecha"])
+        for f in fichas:
+            e, x = f["equipo"], f["ficha"]
+            w.writerow([celda(v) for v in (
+                x.get("codigo"), x.get("tipo") or e["tipo"], e["marca"], e["modelo"], e["serie"], x.get("sede"), x.get("area"),
+                x.get("responsable"), x.get("nombre_red"), e["procesador"], e["ram"]["gb"],
+                " | ".join(texto_disco(d) for d in e["discos"]), e["bateria"].get("salud"), e["windows"]["nombre"],
+                e["windows"]["licencia"], e["office"]["texto"], ", ".join(a["nombre"] for a in e["seguridad"]["antivirus"]),
+                " | ".join(f"{m.get('marca', '')} {m.get('modelo', '')} {m.get('serie', '')}".strip() for m in e["monitores"]),
+                " | ".join(e["impresoras"]), x.get("estado_fisico"), f["calificacion"],
+                " | ".join(h["texto"] for h in f["hallazgos"]), x.get("observaciones"), f["tecnico"], f["fecha"][:10])])
+    return ruta
+
+
+# ------------------------------------------------------------------------------------------- página
+def error_texto(e: pagina.ErrorPagina) -> str:
+    if e.codigo in (200, 400, 404, 405):   # los textos de ErrorPagina hablan de órdenes: aquí va el motivo tal cual
+        return f"La página no lo aceptó: {e.motivo}"
+    return e.para_tecnico()
+
+
+def clientes(clave: str, texto: str = "") -> list[dict]:
+    """Empresas con póliza en la página: [{id, nombre, poliza, equipos, sedes}]."""
+    return pagina.llamar(clave, "poliza_clientes", texto=texto.strip()).get("clientes", [])
+
+
+def enviar(clave: str, emp: Empresa, f: dict, pc: str) -> dict:
+    """Manda un equipo con su ficha en PDF. Reintentar usa el mismo envio_id: la página no lo repite."""
+    if not emp.enlace:
+        raise ValueError("Primero enlaza esta empresa con su cliente en la página")
+    pdf = os.path.join(emp.carpeta, "fichas", f["clave"] + ".pdf")
+    if not os.path.isfile(pdf):
+        ficha_pdf(emp.nombre, f, pdf)
+    archivo = {"nombre": f"ficha-{f['clave']}.pdf", "tipo": "application/pdf", "tam": os.path.getsize(pdf)}
+    try:
+        r = pagina.llamar(clave, "poliza_equipo", cliente_id=emp.enlace["id"], envio_id=f["envio"]["id"], pc=pc,
+                          programa=PROGRAMA, version=f["version"], fecha=f["fecha"], tecnico=f["tecnico"],
+                          equipo=f["equipo"], ficha=f["ficha"], revision=f["revision"], calificacion=f["calificacion"],
+                          hallazgos=f["hallazgos"], archivos=[archivo])
+        for _pos, url in (r.get("subir") or {}).items():
+            pagina.subir(url, pdf, archivo["tipo"])
+        c = pagina.llamar(clave, "poliza_confirmar", envio_id=f["envio"]["id"])
+        if c.get("pendientes"):
+            raise pagina.ErrorPagina(503, "La ficha no terminó de llegar a la página")
+    except pagina.ErrorPagina as e:
+        f["envio"].update(estado="pendiente", error=error_texto(e))
+        emp._guardar_ficha(f)
+        raise
+    f["envio"].update(estado="confirmado", equipo_id=r.get("equipo_id"), accion=r.get("resultado"),
+                      fecha=time.strftime("%Y-%m-%d %H:%M:%S"))
+    f["envio"].pop("error", None)
+    emp._guardar_ficha(f)
+    return r

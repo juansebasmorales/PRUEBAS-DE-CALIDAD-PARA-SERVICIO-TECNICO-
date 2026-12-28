@@ -1,0 +1,579 @@
+"""
+LEVANTAMIENTO - inventario de los equipos de una empresa con póliza.
+
+Se abre en cada equipo desde la misma memoria de PRUEBAS: detecta todo solo, el técnico pone dónde está y cómo lo ve, y
+GUARDAR deja la ficha y el reporte de la empresa en Levantamientos\\<Empresa>. Si está conectado a la página, lo manda.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import tkinter as tk
+import traceback
+from tkinter import messagebox, ttk
+
+import inventario as inv
+import pagina
+import pagina_ui
+
+VERSION = "1.0"
+
+if "__compiled__" in globals():
+    BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
+else:
+    BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROPIAS = os.path.join(BASE, "ProgramData", "PROPIAS")
+RAIZ = os.path.join(BASE, "Levantamientos")
+CONFIG = os.path.join(BASE, "config.json")     # el mismo de PRUEBAS: la clave de la página se configura una sola vez
+
+FONDO, AZUL, GRIS = "#f4f5f7", "#0b5ed7", "#5f6c7b"
+COLOR = {"Bueno": "#1e8e3e", "Requiere atención": "#b06000", "Crítico": "#d93025"}
+COLOR_NIVEL = {"critico": "#d93025", "atencion": "#b06000", "sugerencia": GRIS}
+PRUEBAS_PROPIAS = {"pantalla": "pantalla.exe", "teclado": "teclado.exe", "sonido": "sonido.exe"}
+
+
+def leer_config() -> dict | None:
+    """{} si no existe todavía; None si está dañado (para no pisarlo)."""
+    if not os.path.exists(CONFIG):
+        return {}
+    try:
+        with open(CONFIG, encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def es_admin() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def boton(padre, texto, orden, principal=False, **kw):
+    return tk.Button(padre, text=texto, command=orden, relief="flat", padx=12, pady=4,
+                     font=("Segoe UI", 10, "bold" if principal else "normal"), bg=AZUL if principal else "#e3e6ea",
+                     fg="white" if principal else "#1c1f23", **kw)
+
+
+class ElegirCliente:
+    """Lista de las empresas con póliza de la página, con buscador."""
+
+    def __init__(self, app, al_elegir, texto=""):
+        self.app, self.al_elegir, self.lista, self.consulta = app, al_elegir, [], 0
+        t = self.top = tk.Toplevel(app.root)
+        t.title("Empresa en la página")
+        t.configure(bg="white", padx=18, pady=14)
+        t.transient(app.root)
+        t.grab_set()
+        fila = tk.Frame(t, bg="white")
+        fila.pack(fill="x")
+        self.ent = tk.Entry(fila, font=("Segoe UI", 11), width=38)
+        self.ent.insert(0, texto)
+        self.ent.pack(side="left")
+        self.ent.bind("<Return>", lambda e: self._buscar())
+        boton(fila, "Buscar", self._buscar).pack(side="left", padx=6)
+        self.lbl = tk.Label(t, bg="white", font=("Segoe UI", 10), wraplength=470, justify="left", anchor="w")
+        self.lbl.pack(fill="x", pady=8)
+        self.caja = tk.Listbox(t, font=("Segoe UI", 11), height=10, activestyle="none")
+        self.caja.pack(fill="both", expand=True)
+        self.caja.bind("<Double-1>", lambda e: self._usar())
+        pie = tk.Frame(t, bg="white")
+        pie.pack(fill="x", pady=(12, 0))
+        boton(pie, "USAR ESTA EMPRESA", self._usar, True).pack(side="right")
+        boton(pie, "Cancelar", t.destroy).pack(side="right", padx=8)
+        self._buscar()
+
+    def _buscar(self):
+        self.consulta += 1
+        n, texto, clave = self.consulta, self.ent.get(), self.app.clave_pagina
+        self.lbl.configure(text="Buscando...", fg=GRIS)
+
+        def hilo():
+            try:
+                res, msg = inv.clientes(clave, texto), ""
+            except pagina.ErrorPagina as e:
+                res, msg = [], inv.error_texto(e)
+            self.app.ui_async(self._mostrar, n, res, msg)
+        threading.Thread(target=hilo, daemon=True).start()
+
+    def _mostrar(self, n, res, msg):
+        if n != self.consulta or not self.top.winfo_exists():
+            return
+        self.lista = res
+        self.caja.delete(0, "end")
+        for c in res:
+            pol = c.get("poliza") or {}
+            self.caja.insert("end", c.get("nombre", "") + (f"   ({pol['nombre']})" if pol.get("nombre") else ""))
+        self.lbl.configure(text=msg or (f"{len(res)} empresa(s). Elige la que corresponde." if res else
+                                        "No hay empresas con póliza con ese nombre. Se crean en la página."),
+                           fg=GRIS if res else "#d93025")
+        if res:
+            self.caja.selection_set(0)
+
+    def _usar(self):
+        s = self.caja.curselection()
+        if s:
+            self.top.destroy()
+            self.al_elegir(self.lista[s[0]])
+
+
+class App:
+    def __init__(self):
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+        self.root = tk.Tk()
+        self.root.title(f"LEVANTAMIENTO DE EQUIPOS v{VERSION}")
+        self.root.report_callback_exception = self._error
+        self.escala = self.root.winfo_fpixels("1i") / 96.0
+        ancho = min(int(1120 * self.escala), self.root.winfo_screenwidth() - 20)
+        alto = min(int(720 * self.escala), self.root.winfo_screenheight() - int(90 * self.escala))
+        self.root.geometry(f"{ancho}x{alto}+{(self.root.winfo_screenwidth() - ancho) // 2}+10")
+        self.root.configure(bg=FONDO)
+        self.root.protocol("WM_DELETE_WINDOW", self._salir)
+        cfg = leer_config()
+        self.config_danada = cfg is None
+        self.cfg = cfg or {}
+        self.mio = self.cfg.setdefault("levantamiento", {})
+        self.clave_pagina: str | None = None    # descifrada con el PIN; solo en memoria
+        self.eq: dict | None = None
+        self.guardado = True
+        self.enviando = False
+        self.q: queue.Queue = queue.Queue()
+        self._armar()
+        self.root.after(80, self._cola)
+        self._detectar()
+
+    # ---------------------------------------------------------------- utilidades
+    def _error(self, tipo, valor, tb):
+        try:
+            with open(os.path.join(BASE, "levantamiento_error.log"), "a", encoding="utf-8") as fh:
+                fh.write("".join(traceback.format_exception(tipo, valor, tb)) + "\n")
+        except OSError:
+            pass
+        messagebox.showerror("LEVANTAMIENTO", f"{tipo.__name__}: {valor}", parent=self.root)
+
+    def ui_async(self, fn, *a):
+        self.q.put(lambda: fn(*a))
+
+    def _cola(self):
+        try:
+            while True:
+                self.q.get_nowait()()
+        except queue.Empty:
+            pass
+        except Exception:
+            self._error(*sys.exc_info())
+        self.root.after(80, self._cola)
+
+    def estado(self, txt, color=GRIS):
+        self.lbl_estado.configure(text=txt, fg=color)
+
+    def guardar_config(self):
+        if self.config_danada:
+            return
+        # se relee: PRUEBAS pudo cambiarla mientras tanto
+        actual = leer_config()
+        if actual is None:
+            return
+        actual["levantamiento"] = self.mio
+        if "pagina" in self.cfg:
+            actual["pagina"] = self.cfg["pagina"]
+        try:
+            with open(CONFIG + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump(actual, fh, ensure_ascii=False, indent=2)
+            os.replace(CONFIG + ".tmp", CONFIG)
+        except OSError:
+            pass
+
+    # ---------------------------------------------------------------- ventana
+    def _armar(self):
+        r = self.root
+        estilo = ttk.Style(r)
+        estilo.theme_use("clam")
+        estilo.configure("Treeview", rowheight=int(23 * self.escala), font=("Segoe UI", 9))
+        cab = tk.Frame(r, bg=AZUL, padx=14, pady=8)
+        cab.pack(fill="x")
+        tk.Label(cab, text="Empresa", bg=AZUL, fg="white", font=("Segoe UI", 11, "bold")).pack(side="left")
+        self.var_empresa = tk.StringVar(value=self.mio.get("empresa", ""))
+        self.cmb_empresa = ttk.Combobox(cab, textvariable=self.var_empresa, values=inv.empresas(RAIZ), width=32,
+                                        font=("Segoe UI", 11))
+        self.cmb_empresa.pack(side="left", padx=8)
+        self.cmb_empresa.bind("<<ComboboxSelected>>", lambda e: self._cambio_empresa())
+        self.cmb_empresa.bind("<FocusOut>", lambda e: self._cambio_empresa())
+        boton(cab, "Buscar en la página", self._elegir_cliente).pack(side="left")
+        self.lbl_empresa = tk.Label(cab, bg=AZUL, fg="white", font=("Segoe UI", 10))
+        self.lbl_empresa.pack(side="left", padx=12)
+        self.var_tecnico = tk.StringVar(value=self.mio.get("tecnico") or self.cfg.get("tecnico", ""))
+        tk.Entry(cab, textvariable=self.var_tecnico, width=16, font=("Segoe UI", 10)).pack(side="right")
+        tk.Label(cab, text="Técnico", bg=AZUL, fg="white", font=("Segoe UI", 10)).pack(side="right", padx=6)
+
+        pie = tk.Frame(r, bg=FONDO, padx=14, pady=10)     # antes que el centro: así nunca se queda sin sitio
+        pie.pack(side="bottom", fill="x")
+        self.btn_guardar = boton(pie, "GUARDAR EQUIPO", self._guardar, True, state="disabled")
+        self.btn_guardar.pack(side="right")
+        boton(pie, "Página", self._configurar).pack(side="left")
+        self.btn_enviar = boton(pie, "Enviar pendientes", self._enviar)
+        self.btn_enviar.pack(side="left", padx=6)
+        boton(pie, "Reporte de la empresa", lambda: self._abrir("pdf")).pack(side="left")
+        boton(pie, "Excel", lambda: self._abrir("csv")).pack(side="left", padx=6)
+        boton(pie, "Carpeta", lambda: self._abrir("carpeta")).pack(side="left")
+        self.lbl_estado = tk.Label(r, bg=FONDO, font=("Segoe UI", 10, "bold"), anchor="w", justify="left",
+                                   wraplength=int(1060 * self.escala))
+        self.lbl_estado.pack(side="bottom", fill="x", padx=16)
+
+        centro = tk.Frame(r, bg=FONDO, padx=14, pady=10)
+        centro.pack(fill="both", expand=True)
+        centro.columnconfigure(0, weight=1, uniform="c")
+        centro.columnconfigure(1, weight=1, uniform="c")
+        centro.rowconfigure(0, weight=1)
+        izq = tk.Frame(centro, bg=FONDO)
+        izq.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        izq.rowconfigure(1, weight=3)
+        izq.rowconfigure(3, weight=2)
+        izq.columnconfigure(0, weight=1)
+        self.lbl_equipo = tk.Label(izq, text="Detectando el equipo...", bg=FONDO, font=("Segoe UI", 13, "bold"), anchor="w")
+        self.lbl_equipo.grid(row=0, column=0, sticky="we")
+        self.btn_prog = tk.Button(izq, text="Programas y licencias", command=self._ver_programas, relief="flat", bg="#e3e6ea",
+                                  font=("Segoe UI", 9), padx=8, state="disabled")
+        self.btn_prog.grid(row=0, column=0, sticky="e")
+        self.tabla = ttk.Treeview(izq, columns=("campo", "valor"), show="", height=8, selectmode="browse")
+        self.tabla.column("campo", width=int(140 * self.escala), stretch=False)
+        self.tabla.column("valor", width=int(440 * self.escala))
+        self.tabla.grid(row=1, column=0, sticky="nsew", pady=(4, 8))
+        self.lbl_calif = tk.Label(izq, bg=FONDO, font=("Segoe UI", 11, "bold"), anchor="w")
+        self.lbl_calif.grid(row=2, column=0, sticky="we")
+        self.txt = tk.Text(izq, font=("Segoe UI", 9), relief="flat", height=5, wrap="word", padx=8, pady=6, state="disabled")
+        for k, c in COLOR_NIVEL.items():
+            self.txt.tag_configure(k, foreground=c, font=("Segoe UI", 9, "bold"))
+        self.txt.grid(row=3, column=0, sticky="nsew", pady=(4, 0))
+
+        der = tk.Frame(centro, bg="white", padx=14, pady=10)
+        der.grid(row=0, column=1, sticky="nsew")
+        der.columnconfigure(1, weight=1)
+        self.vars: dict[str, tk.StringVar] = {}
+        for i, (k, nombre) in enumerate(inv.FICHA):
+            v = self.vars[k] = tk.StringVar()
+            v.trace_add("write", lambda *_: self._cambio())
+            tk.Label(der, text=nombre, bg="white", font=("Segoe UI", 9), anchor="w").grid(row=i, column=0, sticky="w")
+            valores = {"tipo": inv.TIPOS, "estado_fisico": inv.ESTADOS_FISICOS}.get(k)
+            w = (ttk.Combobox(der, textvariable=v, values=valores, state="readonly", font=("Segoe UI", 10)) if valores
+                 else tk.Entry(der, textvariable=v, font=("Segoe UI", 10), relief="solid", bd=1))
+            w.grid(row=i, column=1, sticky="we", pady=2, padx=(8, 0))
+            if k == "codigo":
+                self.ent_codigo = w
+        tit = tk.Frame(der, bg="white")
+        tit.grid(row=len(inv.FICHA), column=0, columnspan=2, sticky="we", pady=(8, 2))
+        tk.Label(tit, text="Revisión rápida", bg="white", fg=AZUL, font=("Segoe UI", 10, "bold")).pack(side="left")
+        tk.Button(tit, text="Todo lo que falta: Bien", command=self._todo_bien, relief="flat", bg="#e3e6ea",
+                  font=("Segoe UI", 9), padx=8).pack(side="right")
+        caja = tk.Frame(der, bg="white")
+        caja.grid(row=len(inv.FICHA) + 1, column=0, columnspan=2, sticky="we")
+        self.rev: dict[str, tk.StringVar] = {}
+        for i, (k, nombre, prueba) in enumerate(inv.REVISION):     # dos columnas: cabe en portátiles de pantalla pequeña
+            fila, col = i // 2, (i % 2) * 3
+            v = self.rev[k] = tk.StringVar(value=inv.RESPUESTAS[0])
+            v.trace_add("write", lambda *_: self._cambio())
+            tk.Label(caja, text=nombre, bg="white", font=("Segoe UI", 9)).grid(row=fila, column=col, sticky="w",
+                                                                               padx=(12 if col else 0, 4))
+            ttk.Combobox(caja, textvariable=v, values=inv.RESPUESTAS, state="readonly", width=10,
+                         font=("Segoe UI", 9)).grid(row=fila, column=col + 1, sticky="we", pady=2)
+            if prueba:
+                tk.Button(caja, text="Probar", command=lambda p=prueba: self._probar(p), relief="flat", bg="#e3e6ea",
+                          font=("Segoe UI", 8), padx=4, pady=0).grid(row=fila, column=col + 2, padx=(4, 0))
+            caja.columnconfigure(col + 1, weight=1)
+        self._cambio_empresa()
+
+    # ---------------------------------------------------------------- equipo
+    def _detectar(self):
+        def hilo():
+            try:
+                eq = inv.detectar_equipo(os.path.join(PROPIAS, "discos.exe"), lambda t: self.ui_async(self.estado, t))
+                self.ui_async(self._detectado, eq)
+            except Exception:
+                self.ui_async(self._error, *sys.exc_info())
+        threading.Thread(target=hilo, daemon=True).start()
+
+    def _detectado(self, eq):
+        self.eq = eq
+        self.lbl_equipo.configure(text=" ".join(x for x in (eq["marca"], eq["modelo"]) if x) or "Equipo sin marca")
+        for fila in inv.datos_equipo(eq)[1:]:
+            self.tabla.insert("", "end", values=fila)
+        self.btn_guardar.configure(state="normal")
+        n = sum(1 for p in (eq.get("software") or {}).get("programas", []) if not p["componente"])
+        self.btn_prog.configure(state="normal", text=f"Programas y licencias ({n})")
+        self._cargar_ficha()
+        self.ent_codigo.focus_set()
+        if not es_admin():
+            self.estado(self.lbl_estado["text"] + " Sin permiso de administrador: discos, cifrado y TPM pueden salir sin "
+                                                  "dato.", "#b06000")
+
+    def _ver_programas(self):
+        sw = self.eq.get("software") or {}
+        t = tk.Toplevel(self.root)
+        t.title("Programas y licencias")
+        t.configure(bg="white", padx=14, pady=12)
+        t.transient(self.root)
+        t.geometry(f"{int(900 * self.escala)}x{int(560 * self.escala)}")
+        lic = "\n".join(f"{x['producto']}: {x['estado']} ({x['tipo']})" for x in sw.get("licencias", []))
+        tk.Label(t, text=lic or "Windows no informó licencias.", bg="white", font=("Segoe UI", 9), justify="left",
+                 anchor="w", wraplength=int(860 * self.escala)).pack(fill="x")
+        fila = tk.Frame(t, bg="white")
+        fila.pack(fill="x", pady=8)
+        tk.Label(fila, text="Buscar", bg="white", font=("Segoe UI", 10)).pack(side="left")
+        var, solo = tk.StringVar(), tk.BooleanVar()
+        ent = tk.Entry(fila, textvariable=var, font=("Segoe UI", 10), width=32, relief="solid", bd=1)
+        ent.pack(side="left", padx=8)
+        tk.Checkbutton(fila, text="Solo los que necesitan licencia", variable=solo, bg="white", font=("Segoe UI", 9),
+                       command=lambda: llenar()).pack(side="left")
+        marco = tk.Frame(t, bg="white")
+        marco.pack(fill="both", expand=True)
+        tabla = ttk.Treeview(marco, columns=("n", "v", "e", "l"), show="headings")
+        for c, titulo, ancho in (("n", "Programa", 340), ("v", "Versión", 120), ("e", "Editor", 180), ("l", "Licencia", 220)):
+            tabla.heading(c, text=titulo)
+            tabla.column(c, width=int(ancho * self.escala))
+        barra = ttk.Scrollbar(marco, command=tabla.yview)
+        tabla.configure(yscrollcommand=barra.set)
+        barra.pack(side="right", fill="y")
+        tabla.pack(side="left", fill="both", expand=True)
+
+        def llenar(*_):
+            tabla.delete(*tabla.get_children())
+            q = var.get().lower()
+            for p in sw.get("programas", []):
+                if q in f"{p['nombre']} {p['editor']}".lower() and (p["licencia"] or not solo.get()):
+                    tabla.insert("", "end", values=(p["nombre"], p["version"], p["editor"], p["licencia"]))
+        var.trace_add("write", llenar)
+        llenar()
+        ent.focus_set()
+
+    def _cargar_ficha(self):
+        """Lo que ya se sabe: la ficha guardada de este equipo, o la sede y el área del anterior."""
+        if not self.eq:
+            return
+        emp = self._empresa()
+        f = emp.buscar(self.eq) if emp else None
+        base = f["ficha"] if f else {"sede": self.mio.get("sede", ""), "area": self.mio.get("area", ""),
+                                     "tipo": self.eq["tipo"], "nombre_red": self.eq["nombre_red"], "estado_fisico": "Bueno"}
+        for k, v in self.vars.items():
+            v.set(base.get(k, ""))
+        for k, v in self.rev.items():
+            v.set((f["revision"].get(k) if f else None) or
+                  ("Bien" if k == "red" and pagina_en_linea() else inv.RESPUESTAS[0]))
+        self.guardado = bool(f)
+        self.estado(f"Este equipo ya se levantó el {pagina.fecha_corta(f['fecha'])}: al guardar se actualiza su ficha." if f else
+                    "Listo: completa la ficha y pulsa GUARDAR EQUIPO.", AZUL if f else GRIS)
+
+    def _revision(self) -> dict:
+        return {k: v.get() for k, v in self.rev.items()}
+
+    def _cambio(self):
+        self.guardado = False
+        if not self.eq:
+            return
+        calif, hall = inv.evaluar(self.eq, self._revision(), self.vars["estado_fisico"].get(),
+                                  self.cfg.get("umbral_bateria", 60))
+        self.lbl_calif.configure(text=calif, fg=COLOR[calif])
+        self.txt.configure(state="normal")
+        self.txt.delete("1.0", "end")
+        for h in hall:
+            self.txt.insert("end", h["texto"] + ". ", h["nivel"])
+            self.txt.insert("end", h["accion"] + ".\n")
+        if not hall:
+            self.txt.insert("end", "Sin novedades.")
+        self.txt.configure(state="disabled")
+
+    def _todo_bien(self):
+        for v in self.rev.values():
+            if v.get() == inv.RESPUESTAS[0]:
+                v.set("Bien")
+
+    def _probar(self, cual):
+        exe = os.path.join(PROPIAS, PRUEBAS_PROPIAS[cual])
+        if not os.path.isfile(exe):
+            self.estado(f"Falta {PRUEBAS_PROPIAS[cual]} en ProgramData\\PROPIAS: actualiza la memoria.", "#d93025")
+            return
+        subprocess.Popen([exe], cwd=PROPIAS)
+
+    # ---------------------------------------------------------------- empresa
+    def _empresa(self) -> inv.Empresa | None:
+        try:
+            return inv.Empresa(RAIZ, self.var_empresa.get())
+        except ValueError:
+            return None
+
+    def _cambio_empresa(self):
+        emp = self._empresa()
+        nombre = emp.nombre if emp else ""
+        if not nombre:
+            txt = "Escribe el nombre o búscala en la página"
+        else:
+            fichas = emp.fichas()
+            falta = sum(1 for f in fichas if (f.get("envio") or {}).get("estado") != "confirmado")
+            txt = f"{len(fichas)} equipo(s)" + (f", {falta} sin enviar" if falta else "") + \
+                  ("" if emp.enlace else ", sin enlazar con la página")
+        self.lbl_empresa.configure(text=txt)
+        if nombre != getattr(self, "_ultima", None):
+            self._ultima = nombre
+            if self.eq and self.guardado:     # no se borra lo que ya se escribió
+                self._cargar_ficha()
+
+    def _con_clave(self) -> bool:
+        if not (self.cfg.get("pagina") or {}).get("clave"):
+            messagebox.showinfo("LEVANTAMIENTO", "Primero conecta la página: botón «Página», con la clave que crea el "
+                                                 "administrador.", parent=self.root)
+            return False
+        if not self.clave_pagina:
+            self.clave_pagina = pagina_ui.pedir_pin(self)
+        return bool(self.clave_pagina)
+
+    def _elegir_cliente(self):
+        if self._con_clave():
+            ElegirCliente(self, self._enlazar, self.var_empresa.get())
+
+    def _enlazar(self, cliente: dict):
+        emp = self._empresa()
+        if emp is None or not emp.fichas():       # empresa nueva: toma el nombre de la página
+            self.var_empresa.set(inv.limpio(cliente.get("nombre", "")))
+            emp = self._empresa()
+        elif not messagebox.askyesno("LEVANTAMIENTO", f"¿Enlazar los equipos de «{emp.nombre}» con «{cliente['nombre']}» "
+                                                      "de la página?", parent=self.root):
+            return
+        emp.enlazar({k: cliente.get(k) for k in ("id", "nombre", "poliza")})
+        self.cmb_empresa.configure(values=inv.empresas(RAIZ))
+        self._cambio_empresa()
+        self.estado(f"Empresa enlazada con la página: {cliente['nombre']}", COLOR["Bueno"])
+
+    def _configurar(self):
+        def listo():
+            self.guardar_config()
+            self.estado("Conexión con la página guardada.")
+        pagina_ui.ConfigPagina(self, listo)
+
+    # ---------------------------------------------------------------- guardar y enviar
+    def _guardar(self):
+        emp = self._empresa()
+        if not emp:
+            self.estado("Escribe o elige la empresa (arriba).", "#d93025")
+            self.cmb_empresa.focus_set()
+            return
+        try:
+            f = emp.guardar(self.eq, {k: v.get() for k, v in self.vars.items()}, self._revision(),
+                            self.var_tecnico.get().strip(), VERSION, self.cfg.get("umbral_bateria", 60))
+        except ValueError as e:
+            self.estado(str(e), "#d93025")
+            return
+        except OSError as e:
+            self.estado(f"No se pudo guardar en la memoria: {e.strerror or e}", "#d93025")
+            return
+        self.guardado = True
+        self.mio.update(empresa=emp.nombre, sede=f["ficha"]["sede"], area=f["ficha"]["area"],
+                        tecnico=self.var_tecnico.get().strip())
+        self.guardar_config()
+        self.cmb_empresa.configure(values=inv.empresas(RAIZ))
+        self._ultima = emp.nombre
+        aviso = ""
+        try:
+            emp.reportes()
+        except OSError:
+            aviso = " El reporte de la empresa está abierto: ciérralo y vuelve a guardar para actualizarlo."
+        self._cambio_empresa()
+        self.estado(f"Guardado: {f['clave']} ({f['calificacion']}). Ya puedes pasar al siguiente equipo." + aviso,
+                    "#b06000" if aviso else COLOR["Bueno"])
+        if self.clave_pagina and emp.enlace:
+            self._enviar()
+
+    def _enviar(self):
+        emp = self._empresa()
+        if self.enviando or not emp:
+            return
+        fichas = emp.pendientes()
+        if not fichas:
+            self.estado("No hay equipos pendientes por enviar de esta empresa.")
+            return
+        if not self._con_clave():
+            return
+        if not emp.enlace:
+            self.estado("Elige a qué empresa de la página corresponden estos equipos y vuelve a enviar.", "#b06000")
+            ElegirCliente(self, self._enlazar, emp.nombre)
+            return
+        self.enviando = True
+        self.btn_enviar.configure(state="disabled")
+        clave, pc = self.clave_pagina, (self.cfg.get("pagina") or {}).get("pc", "USB taller")
+
+        def hilo():
+            bien, errores = 0, []
+            try:
+                for n, f in enumerate(fichas, 1):
+                    self.ui_async(self.estado, f"Enviando {n} de {len(fichas)}: {f['clave']}...")
+                    try:
+                        inv.enviar(clave, emp, f, pc)
+                        bien += 1
+                    except pagina.ErrorPagina as e:
+                        errores.append(f"{f['clave']}: {inv.error_texto(e)}")
+                        if e.reintentar or e.codigo == 401:    # sin conexión o clave mala: los demás fallarían igual
+                            break
+            except Exception as e:  # noqa: BLE001
+                errores.append(f"{type(e).__name__}: {e}")
+            self.ui_async(self._enviado, bien, len(fichas), errores)
+        threading.Thread(target=hilo, daemon=True).start()
+
+    def _enviado(self, bien, total, errores):
+        self.enviando = False
+        self.btn_enviar.configure(state="normal")
+        self._cambio_empresa()
+        if errores:
+            self.estado(f"Enviados {bien} de {total}. {errores[0]} Lo demás queda guardado para reintentar.", "#d93025")
+        else:
+            self.estado(f"Listo: {bien} equipo(s) en la página.", COLOR["Bueno"])
+
+    def _abrir(self, que):
+        emp = self._empresa()
+        if not emp or not emp.fichas():
+            self.estado("Esta empresa todavía no tiene equipos guardados.", "#b06000")
+            return
+        try:
+            pdf, tabla = emp.reportes()
+        except OSError:
+            self.estado("El reporte está abierto en otro programa: ciérralo para actualizarlo.", "#b06000")
+            return
+        os.startfile({"pdf": pdf, "csv": tabla, "carpeta": emp.carpeta}[que])
+
+    def _salir(self):
+        if self.enviando and not messagebox.askyesno("LEVANTAMIENTO", "Se están enviando equipos. ¿Cerrar de todos modos? "
+                                                     "Lo que falte queda pendiente.", parent=self.root):
+            return
+        if self.eq and not self.guardado and not messagebox.askyesno(
+                "LEVANTAMIENTO", "Este equipo no se ha guardado. ¿Cerrar sin guardar?", parent=self.root):
+            return
+        self.root.destroy()
+
+
+def pagina_en_linea() -> bool:
+    """El equipo tiene red (consulta de Windows, sin salir a internet)."""
+    try:
+        return bool(ctypes.windll.wininet.InternetGetConnectedState(ctypes.byref(ctypes.c_ulong()), 0))
+    except Exception:
+        return False
+
+
+def main():
+    # el estado de los discos necesita administrador; si no lo dan (equipo de la empresa), sigue con lo que se pueda
+    if "__compiled__" in globals() and not es_admin() and "--sin-admin" not in sys.argv:
+        r = ctypes.windll.shell32.ShellExecuteW(None, "runas", os.path.abspath(sys.argv[0]), "--sin-admin", BASE, 1)
+        if r > 32:
+            return
+    App().root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

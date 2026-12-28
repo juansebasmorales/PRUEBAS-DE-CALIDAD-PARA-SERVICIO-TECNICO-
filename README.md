@@ -1,4 +1,4 @@
-# PRUEBAS v24.0 — recorrido de diagnóstico con evidencia automática
+# PRUEBAS v24.1 — recorrido de diagnóstico con evidencia automática
 
 `PRUEBAS.exe` guía al técnico por todas las pruebas de un equipo, **detecta sola** todo lo que se puede detectar
 y **toma una foto de la pantalla** como evidencia de cada prueba. Al terminar deja el checklist en HTML con las
@@ -72,6 +72,23 @@ la revisión sin correr nada.
 pulsa **PROBAR ESTA** (o doble clic); se pueden correr las que se quiera, en cualquier orden. Queda en
 `Informes\SUELTA_<fecha>\`.
 
+## Levantamiento de equipos (empresas con póliza)
+
+`LEVANTAMIENTO.exe` va en la misma carpeta y hace el inventario de los equipos de una empresa. Se abre en cada equipo:
+detecta solo el hardware, la salud de discos y batería, Windows, antivirus, firewall, monitores, impresoras, los programas
+instalados y las licencias (solo lee, no instala nada). El técnico pone código, sede, área, responsable y una revisión rápida, y **GUARDAR EQUIPO**.
+
+- La empresa, la sede y el área se recuerdan para el siguiente equipo. Volver a guardar el mismo equipo lo actualiza.
+- En `Levantamientos\<Empresa>\` quedan la ficha PDF de cada equipo, el reporte general en PDF y el inventario para Excel.
+- `Programas <Empresa>.csv`: un renglón por programa y equipo. Marca los que necesitan licencia, los que ya no tienen soporte
+  y los de acceso remoto. **Nunca guarda claves de producto**, solo el tipo y el estado de cada licencia.
+- Califica cada equipo: Bueno, Requiere atención o Crítico, con lo que se recomienda.
+- Pide administrador; si la empresa no lo da, sigue, pero discos, cifrado y TPM pueden salir sin dato.
+- Usa la misma conexión con la página (clave y PIN de `config.json`). El contrato está en `PROMPT_PAGINA_LEVANTAMIENTO.md`;
+  sin internet queda pendiente y se manda con **Enviar pendientes**.
+- `Levantamientos` nunca se publica en Drive ni en GitHub.
+
+Código: `src\levantamiento.py` (ventana) `src\inventario.py` y `src\programas.py`. Pruebas: `py -m unittest prueba_levantamiento` desde `src`.
 ## config.json
 
 - `carpeta_copia`: si se llena (p. ej. `C:\\Users\\PC\\OneDrive\\FOTOS EVIDENCIA`), al generar el reporte se copia
@@ -118,7 +135,7 @@ Al elegir una orden en la página (p. ej. OS-2567), si ya hay una carpeta con su
 ## Actualizar (en cada USB o PC)
 
 Doble clic en **`ACTUALIZAR.bat`**. Compara con la carpeta pública de Google Drive y baja **solo los archivos que
-cambiaron** (comprueba cada uno con SHA-256). No toca `Informes`, `config.json` ni `WIFI.xml`. Si `PRUEBAS.exe`
+cambiaron** (comprueba cada uno con SHA-256). No toca `Informes`, `Levantamientos`, `config.json` ni `WIFI.xml`. Si `PRUEBAS.exe`
 está abierto, el anterior queda como `PRUEBAS.exe.viejo`. La primera vez revisa todo (1-2 minutos); después tarda
 unos segundos.
 

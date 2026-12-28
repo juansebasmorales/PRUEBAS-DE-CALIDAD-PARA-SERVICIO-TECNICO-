@@ -8,6 +8,10 @@ Informes/*
 WIFI.xml
 config.json
 PRUEBAS*.exe
+LEVANTAMIENTO*.exe
+# Inventarios de empresas
+Levantamientos/
+*.log
 # Actualizador
 version.json
 .actualizacion_cache.json

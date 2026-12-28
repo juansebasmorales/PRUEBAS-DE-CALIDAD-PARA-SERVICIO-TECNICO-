@@ -1,11 +1,12 @@
 """
-Compila PRUEBAS.exe (un solo archivo, pide administrador solo) con Nuitka.
+Compila PRUEBAS.exe y LEVANTAMIENTO.exe (un solo archivo cada uno) con Nuitka.
 
     py construir_exe.py
 
 Necesita (una vez):  py -m pip install nuitka pillow zstandard   y Rust (https://rustup.rs, versión gnu)
 Primero compila los programas propios de src\\propias y los deja en ProgramData\\PROPIAS (solo eso: --propias).
-Resultado: PRUEBAS.exe en esta carpeta, junto a ProgramData\\ (las herramientas) e Informes\\.
+Solo uno de los dos: --pruebas o --levantamiento.
+Resultado: los .exe en esta carpeta, junto a ProgramData\\ (las herramientas) e Informes\\.
 """
 
 from __future__ import annotations
@@ -23,8 +24,16 @@ ICONO = os.path.join(SRC, "pruebas.ico")
 BUILD = os.path.join(APP_DIR, "build")
 
 
-def version() -> str:
-    with open(os.path.join(SRC, "pruebas.py"), encoding="utf-8") as fh:
+# nombre del .exe -> (código, descripción, pide administrador siempre). LEVANTAMIENTO lo pide él mismo: en el equipo de una
+# empresa puede no haber clave de administrador, y entonces sigue con lo que se pueda leer
+PROGRAMAS = {
+    "PRUEBAS": ("pruebas.py", "Recorrido de diagnostico con evidencia", True),
+    "LEVANTAMIENTO": ("levantamiento.py", "Levantamiento de equipos de una empresa", False),
+}
+
+
+def version(codigo: str) -> str:
+    with open(os.path.join(SRC, codigo), encoding="utf-8") as fh:
         return re.search(r'^VERSION = "([^"]+)"', fh.read(), re.M).group(1)
 
 
@@ -61,42 +70,50 @@ def main() -> int:
         return 1
     if "--propias" in sys.argv:
         return 0
-    ver = version()
     if not os.path.isfile(ICONO):
         crear_icono()
+    pedidos = [n for n in PROGRAMAS if "--" + n.lower() in sys.argv] or list(PROGRAMAS)
+    return 0 if all(compilar(n) for n in pedidos) else 1
+
+
+def compilar(nombre: str) -> bool:
+    codigo, descripcion, admin = PROGRAMAS[nombre]
+    ver = version(codigo)
     v4 = ".".join((ver.split(".") + ["0", "0", "0"])[:4])
     cmd = [sys.executable, "-m", "nuitka", "--onefile", "--assume-yes-for-downloads",
-           "--enable-plugin=tk-inter", "--windows-console-mode=disable", "--windows-uac-admin",
+           "--enable-plugin=tk-inter", "--windows-console-mode=disable", *(["--windows-uac-admin"] if admin else []),
            "--windows-icon-from-ico=" + ICONO,
            # se descomprime una sola vez por equipo (las siguientes aperturas son inmediatas). La fecha y hora de
            # compilación van en la carpeta: si no, un equipo que ya abrió otra compilación de la misma versión
            # seguiría usando los archivos viejos
-           "--onefile-tempdir-spec={CACHE_DIR}/PRUEBAS/" + ver + "-" + time.strftime("%Y%m%d%H%M%S"),
+           # (LEVANTAMIENTO usa la carpeta temporal, que se borra al cerrar: no deja nada en los equipos de la empresa)
+           *([] if nombre == "LEVANTAMIENTO" else ["--onefile-tempdir-spec={CACHE_DIR}/" + nombre + "/" + ver + "-"
+                                                   + time.strftime("%Y%m%d%H%M%S")]),
            "--include-module=PIL.ImageGrab", "--include-module=PIL.JpegImagePlugin",
            "--nofollow-import-to=numpy", "--nofollow-import-to=PIL.ImageQt", "--nofollow-import-to=PIL.ImageTk",
-           "--company-name=Servicio tecnico", "--product-name=PRUEBAS", "--file-version=" + v4,
-           "--product-version=" + v4, "--file-description=Recorrido de diagnostico con evidencia",
-           "--output-dir=" + BUILD, "--output-filename=PRUEBAS.exe", "--remove-output",
-           os.path.join(SRC, "pruebas.py")]
-    print(f"Compilando PRUEBAS {ver} con Nuitka (tarda varios minutos)...")
+           "--company-name=Servicio tecnico", "--product-name=" + nombre, "--file-version=" + v4,
+           "--product-version=" + v4, "--file-description=" + descripcion,
+           "--output-dir=" + BUILD, "--output-filename=" + nombre + ".exe", "--remove-output",
+           os.path.join(SRC, codigo)]
+    print(f"Compilando {nombre} {ver} con Nuitka (tarda varios minutos)...")
     if subprocess.run(cmd, cwd=SRC).returncode != 0:
         print("FALLA: Nuitka no pudo compilar (ver los mensajes de arriba).")
-        return 1
-    destino = os.path.join(APP_DIR, "PRUEBAS.exe")
+        return False
+    destino = os.path.join(APP_DIR, nombre + ".exe")
     try:
-        shutil.copy2(os.path.join(BUILD, "PRUEBAS.exe"), destino)
+        shutil.copy2(os.path.join(BUILD, nombre + ".exe"), destino)
     except PermissionError:
         # está abierto: Windows deja renombrar un .exe en uso, así que se aparta y se pone el nuevo
-        viejo = os.path.join(APP_DIR, "PRUEBAS_viejo.exe")
+        viejo = os.path.join(APP_DIR, nombre + "_viejo.exe")
         try:
             os.remove(viejo)
         except OSError:
-            viejo = os.path.join(APP_DIR, f"PRUEBAS_viejo_{os.getpid()}.exe")
+            viejo = os.path.join(APP_DIR, f"{nombre}_viejo_{os.getpid()}.exe")
         os.rename(destino, viejo)
-        shutil.copy2(os.path.join(BUILD, "PRUEBAS.exe"), destino)
-        print(f"PRUEBAS.exe estaba abierto: la versión anterior quedó como {os.path.basename(viejo)}")
+        shutil.copy2(os.path.join(BUILD, nombre + ".exe"), destino)
+        print(f"{nombre}.exe estaba abierto: la versión anterior quedó como {os.path.basename(viejo)}")
     print("LISTO:", destino)
-    return 0
+    return True
 
 
 if __name__ == "__main__":

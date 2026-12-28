@@ -1,0 +1,254 @@
+"""Pruebas del levantamiento, con una página simulada:  py -m unittest prueba_levantamiento  (desde src)."""
+
+import copy
+import csv
+import json
+import os
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+class Pagina(BaseHTTPRequestHandler):
+    """Cumple el contrato propuesto: poliza_clientes, poliza_equipo, PUT del archivo y poliza_confirmar."""
+    equipos, envios, archivos, cortar = {}, {}, {}, False
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self, codigo, d):
+        b = json.dumps(d).encode()
+        self.send_response(codigo)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_PUT(self):
+        Pagina.archivos[self.path[1:]] = self.rfile.read(int(self.headers["Content-Length"]))
+        self._json(200, {})
+
+    def do_POST(self):
+        d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if d["clave"] != "tp_prueba":
+            return self._json(401, {"ok": False, "motivo": "clave"})
+        if d["accion"] == "poliza_clientes":
+            return self._json(200, {"ok": True, "clientes": [{"id": "c1", "nombre": "Empresa Demo S.A.S.",
+                                                             "poliza": {"id": "p1", "nombre": "Póliza anual"}}]})
+        if d["accion"] == "poliza_equipo":
+            if Pagina.cortar:
+                return self._json(503, {"ok": False, "motivo": "caída"})
+            e = d["equipo"]
+            k = (d["cliente_id"], e["serie"] or e["huella"] or d["ficha"]["codigo"])
+            r = "actualizado" if k in Pagina.equipos else "creado"
+            Pagina.equipos[k] = d
+            Pagina.envios[d["envio_id"]] = d["archivos"][0]["tam"]
+            url = f"http://127.0.0.1:{self.server.server_port}/{d['envio_id']}"
+            return self._json(200, {"ok": True, "equipo_id": "e" + k[1], "resultado": r, "subir": {"0": url}})
+        if d["accion"] == "poliza_confirmar":
+            falta = len(Pagina.archivos.get(d["envio_id"], b"")) != Pagina.envios[d["envio_id"]]
+            return self._json(200, {"ok": True, "pendientes": ["0"] if falta else []})
+        return self._json(400, {"ok": False, "motivo": "Acción desconocida"})
+
+
+servidor = HTTPServer(("127.0.0.1", 0), Pagina)
+threading.Thread(target=servidor.serve_forever, daemon=True).start()
+os.environ["PRUEBAS_API_URL"] = f"http://127.0.0.1:{servidor.server_port}/api"
+
+import inventario as inv  # noqa: E402
+import pagina  # noqa: E402
+import programas  # noqa: E402
+
+pagina.API = os.environ["PRUEBAS_API_URL"]
+
+EQUIPO = {
+    "marca": "LENOVO", "modelo": "ThinkPad L14", "serie": "PFDEMO01", "huella": "a" * 32, "tipo": "Portátil",
+    "nombre_red": "PC-01", "en_dominio": False, "placa": "LENOVO 20X", "bios": "R1", "procesador": "Core i5",
+    "ram": {"gb": 16, "modulos": 1, "ranuras": 2, "detalle": "16 GB DDR4"}, "video": ["Intel"],
+    "discos": [{"modelo": "SSD X", "gb": 512, "tipo": "SSD", "bus": "NVMe", "unidades": "C:", "salud": "Bueno", "vida": 95,
+                "horas": 10, "temperatura": 40, "motivos": []}],
+    "disco_sistema": {"gb": 476, "libre_gb": 200}, "bateria": {"salud": 90},
+    "windows": {"nombre": "Windows 11 Pro", "version": "25H2", "compilacion": 26200, "edicion": "Professional",
+                "servidor": False, "activado": True, "licencia": "Activado", "instalado": "", "ultima_actualizacion": ""},
+    "office": {"resultado": "OK", "texto": "Office activado"},
+    "seguridad": {"antivirus": [{"nombre": "Defender", "activo": True}], "tpm": "2.0", "cifrado": "No"},
+    "red": {"cable": [], "wifi": ["Wi-Fi"]}, "monitores": [], "impresoras": [], "controladores_error": [],
+}
+
+
+def equipo(**cambios):
+    e = copy.deepcopy(EQUIPO)
+    for k, v in cambios.items():
+        e[k] = {**e.get(k, {}), **v} if isinstance(v, dict) else v
+    return e
+
+
+class Calificar(unittest.TestCase):
+    def niveles(self, **k):
+        return inv.evaluar(equipo(**k), {})
+
+    def test_bueno(self):
+        self.assertEqual(self.niveles(), ("Bueno", []))
+
+    def test_disco_malo_es_critico(self):
+        d = {**EQUIPO["discos"][0], "salud": "Malo"}
+        self.assertEqual(self.niveles(discos=[d])[0], "Crítico")
+
+    def test_sugerencias_no_bajan_la_calificacion(self):
+        d = {**EQUIPO["discos"][0], "tipo": "HDD", "vida": None}
+        estado, h = self.niveles(discos=[d], ram={"gb": 4})
+        self.assertEqual((estado, len(h)), ("Bueno", 2))
+
+    def test_windows_10_pero_no_ltsc(self):
+        self.assertEqual(self.niveles(windows={"compilacion": 19045})[0], "Requiere atención")
+        for ed in ("EnterpriseS", "IoTEnterpriseS"):
+            self.assertEqual(self.niveles(windows={"compilacion": 19044, "edicion": ed})[0], "Bueno")
+
+    def test_bateria_disco_lleno_y_revision(self):
+        self.assertEqual(self.niveles(bateria={"salud": 40})[0], "Requiere atención")
+        self.assertEqual(self.niveles(disco_sistema={"libre_gb": 20})[0], "Requiere atención")
+        self.assertEqual(inv.evaluar(equipo(), {"teclado": "Falla"})[0], "Requiere atención")
+
+    def test_antivirus(self):
+        self.assertTrue(inv.antivirus_activo(397568))     # 0x61100: Defender encendido
+        self.assertFalse(inv.antivirus_activo(393472))    # 0x60100: apagado
+
+
+def instalado(*nombres, **mas):
+    return programas.ordenar({"programas": [{"nombre": n, "version": "1", "editor": "X", "fecha": "20260102"} for n in nombres],
+                              "cortafuegos": 1, **mas})
+
+
+class Programas(unittest.TestCase):
+    def test_ordena_sin_repetidos_ni_parches(self):
+        s = instalado("VLC", "VLC", "Microsoft Visual C++ 2013 Redistributable", "Update for X (KB123456)")
+        self.assertEqual([(p["nombre"], p["componente"]) for p in s["programas"]],
+                         [("VLC", False), ("Microsoft Visual C++ 2013 Redistributable", True)])
+        self.assertEqual(s["programas"][0]["fecha"], "2026-01-02")
+
+    def test_cuales_necesitan_licencia(self):
+        s = instalado("Adobe Acrobat Reader DC", "Adobe Acrobat Pro", "Microsoft Office Hogar y Empresas 2024 - es-es",
+                      "Microsoft Teams Meeting Add-in for Microsoft Office", "Microsoft SQL Server 2019 Express", "AutoCAD 2025",
+                      "Siigo Nube", "Google Chrome", "MATLAB R2026a")
+        self.assertEqual({p["nombre"] for p in programas.de_pago(s)},
+                         {"Adobe Acrobat Pro", "Microsoft Office Hogar y Empresas 2024 - es-es", "AutoCAD 2025", "Siigo Nube",
+                          "MATLAB R2026a"})
+
+    def test_tipos_de_licencia(self):
+        for canal, detalle, tipo in (("OEM:DM", "OEM_DM channel", "OEM (de fábrica)"), ("Volume:GVLK", "VOLUME_KMSCLIENT channel",
+                                     "Volumen (KMS)"), ("Volume:MAK", "VOLUME_MAK channel", "Volumen (MAK)"),
+                                     ("Retail", "RETAIL channel", "Retail (comprada)"),
+                                     ("Retail:TB:Sub", "Office 16, TIMEBASED_SUB channel", "Suscripción"),
+                                     ("Retail", "RETAIL(Grace) channel", "Prueba o evaluación")):
+            self.assertEqual(programas.tipo_licencia(canal, detalle), tipo)
+
+    def test_hallazgos(self):
+        def h(s, dominio=False):
+            return {(n, t.split(":")[0]) for n, t, _a in programas.hallazgos(s, dominio)}
+        self.assertEqual(h(instalado("Google Chrome", "Microsoft Office LTSC 2024", "Java(TM) SE Development Kit 27")), set())
+        self.assertEqual(h(instalado("Microsoft Office Professional Plus 2016")), {("atencion", "Microsoft Office Professional Plus 2016")})
+        self.assertEqual(h(instalado("KMSpico", "AnyDesk")), {("atencion", "Activador no oficial instalado"),
+                                                              ("sugerencia", "Acceso remoto instalado")})
+        kms = instalado(licencias={"producto": "Windows", "estado": 1, "canal": "Volume:GVLK", "detalle": "VOLUME_KMSCLIENT channel"})
+        self.assertEqual((len(h(kms)), len(h(kms, True))), (1, 0))
+
+    def test_reporte_y_excel_con_programas(self):
+        with tempfile.TemporaryDirectory() as d:
+            emp = inv.Empresa(d, "Demo")
+            emp.guardar(equipo(software=instalado("AutoCAD 2025", *(f"Programa {n}" for n in range(200)))), {}, {}, "", "1")
+            emp.reportes()
+            with open(os.path.join(emp.carpeta, "Programas Demo.csv"), encoding="utf-8-sig", newline="") as fh:
+                self.assertEqual(len(list(csv.reader(fh, delimiter=";"))), 202)
+
+
+class Guardar(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.emp = inv.Empresa(self.tmp.name, "Empresa: Demo / Cali")
+
+    def guardar(self, eq, **ficha):
+        return self.emp.guardar(eq, {"tipo": "Portátil", "estado_fisico": "Bueno", **ficha}, {}, "Técnico", "1.0")
+
+    def test_mismo_equipo_se_actualiza(self):
+        self.guardar(equipo(), area="Ventas")
+        self.guardar(equipo(), area="Bodega")
+        self.assertEqual([f["ficha"]["area"] for f in self.emp.fichas()], ["Bodega"])
+
+    def test_misma_serie_otra_marca(self):
+        self.guardar(equipo())
+        self.guardar(equipo(marca="HP"))
+        self.assertEqual(len(self.emp.fichas()), 2)
+
+    def test_sin_serie(self):
+        self.guardar(equipo(serie="", huella="b" * 32))
+        self.guardar(equipo(serie="", huella="c" * 32))
+        self.guardar(equipo(serie="", huella="c" * 32))
+        self.assertEqual(len(self.emp.fichas()), 2)
+        with self.assertRaises(ValueError):
+            self.guardar(equipo(serie="", huella=""))
+        self.guardar(equipo(serie="", huella=""), codigo="INV-9")
+
+    def test_codigo_repetido(self):
+        self.guardar(equipo(), codigo="INV-1")
+        with self.assertRaises(ValueError):
+            self.guardar(equipo(serie="OTRA"), codigo="inv-1")
+
+    def test_reportes(self):
+        for n in range(30):
+            self.guardar(equipo(serie=f"S{n:03}", windows={"compilacion": 19045}), observaciones="=1+1")
+        pdf, tabla = self.emp.reportes()
+        with open(pdf, "rb") as fh:
+            self.assertTrue(fh.read().startswith(b"%PDF"))
+        with open(tabla, encoding="utf-8-sig", newline="") as fh:
+            filas = list(csv.reader(fh, delimiter=";"))
+        self.assertEqual(len(filas), 31)
+        self.assertEqual({len(f) for f in filas}, {25})
+        self.assertEqual(filas[1][22], "'=1+1")
+
+    def test_nombres_de_windows(self):
+        self.assertEqual(inv.limpio("CON"), "CON_")
+        self.assertEqual(inv.limpio(" ..\\..\\x "), "x")
+        with self.assertRaises(ValueError):
+            inv.Empresa(self.tmp.name, "  ")
+
+
+class Enviar(Guardar):
+    def setUp(self):
+        super().setUp()
+        Pagina.equipos, Pagina.envios, Pagina.archivos, Pagina.cortar = {}, {}, {}, False
+        self.emp.enlazar(inv.clientes("tp_prueba")[0])
+
+    def test_envia_actualiza_y_no_repite(self):
+        for esperado in ("creado", "actualizado"):
+            f = self.guardar(equipo())
+            self.assertEqual(inv.enviar("tp_prueba", self.emp, f, "USB")["resultado"], esperado)
+            self.assertEqual(self.emp.pendientes(), [])
+        self.assertEqual(len(Pagina.equipos), 1)
+
+    def test_corte_reintenta_con_el_mismo_envio(self):
+        f = self.guardar(equipo())
+        Pagina.cortar = True
+        with self.assertRaises(pagina.ErrorPagina):
+            inv.enviar("tp_prueba", self.emp, f, "USB")
+        pendiente = self.emp.pendientes()[0]
+        self.assertEqual(pendiente["envio"]["id"], f["envio"]["id"])
+        Pagina.cortar = False
+        inv.enviar("tp_prueba", self.emp, pendiente, "USB")
+        self.assertEqual(self.emp.pendientes(), [])
+
+    def test_otro_cliente_vuelve_a_mandar(self):
+        inv.enviar("tp_prueba", self.emp, self.guardar(equipo()), "USB")
+        self.emp.enlazar({"id": "c2", "nombre": "Otra"})
+        self.assertEqual(len(self.emp.pendientes()), 1)
+
+    def test_la_clave_no_queda_en_disco(self):
+        inv.enviar("tp_prueba", self.emp, self.guardar(equipo()), "USB")
+        for raiz, _d, nombres in os.walk(self.tmp.name):
+            for n in nombres:
+                with open(os.path.join(raiz, n), "rb") as fh:
+                    self.assertNotIn(b"tp_prueba", fh.read())
+
+
+if __name__ == "__main__":
+    unittest.main()

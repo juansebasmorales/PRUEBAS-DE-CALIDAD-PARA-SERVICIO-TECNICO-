@@ -296,7 +296,8 @@ def discos_propios(exe: str, timeout: int = 60) -> list[dict]:
     """Estado de los discos con el programa propio (discos.exe --json). [] si no se pudo."""
     ruta = os.path.join(tempfile.gettempdir(), f"pruebas_discos_{os.getpid()}.json")
     try:
-        subprocess.run([exe, "--json", ruta], timeout=timeout, creationflags=0x08000000)
+        # --sin-admin: que responda con lo que pueda leer en vez de abrir el aviso de administrador
+        subprocess.run([exe, "--json", ruta, "--sin-admin"], timeout=timeout, creationflags=0x08000000)
         with open(ruta, encoding="utf-8") as fh:
             datos = json.load(fh)["discos"]
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
