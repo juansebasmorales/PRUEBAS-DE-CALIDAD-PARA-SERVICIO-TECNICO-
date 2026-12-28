@@ -88,8 +88,6 @@ servidor = HTTPServer(("127.0.0.1", 0), Pagina)
 threading.Thread(target=servidor.serve_forever, daemon=True).start()
 os.environ["PRUEBAS_API_URL"] = f"http://127.0.0.1:{servidor.server_port}/api"
 
-import antiguo  # noqa: E402
-import detectar  # noqa: E402
 import inventario as inv  # noqa: E402
 import pagina  # noqa: E402
 import programas  # noqa: E402
@@ -226,44 +224,6 @@ class DelPC(unittest.TestCase):
         self.assertEqual(inv.ordenar_ficha({"nombre": "Administracion Ventas Hidalgo", "usuario": "x"})["responsable"],
                          "Administracion Ventas Hidalgo")
         self.assertEqual(inv.ordenar_ficha({"sitio": "Default-First-Site-Name", "x": None}), {})
-
-
-class WindowsAntiguo(unittest.TestCase):
-    """La versión para Windows 7: las mismas lecturas con lo que trae su PowerShell."""
-
-    def test_json_propio(self):
-        guion = antiguo.adaptar("""$r=[ordered]@{t='ñ "\\ á'; n=5; d=1.5; si=$true; nada=$null; vacia=@(); una=@('x'); l=@([ordered]@{a=1},[ordered]@{a=2})}
-$r | ConvertTo-Json -Depth 4 -Compress""")
-        r = json.loads(detectar.powershell(guion))
-        self.assertEqual(r, {"t": 'ñ "\\ á', "n": 5, "d": 1.5, "si": True, "nada": None, "vacia": [], "una": ["x"],
-                             "l": [{"a": 1}, {"a": 2}]})
-
-    def test_lee_el_equipo(self):
-        antes = detectar.ANTIGUO
-        detectar.ANTIGUO = True
-        try:
-            hw = detectar.hardware()
-        finally:
-            detectar.ANTIGUO = antes
-        self.assertTrue(hw["cpu"] and hw["sistema"] and hw["discos"])
-
-    def test_sin_ordenes_nuevas(self):
-        for g in (detectar._PS_HARDWARE, detectar._PS_LICENCIA, detectar._PS_OFFICE, detectar._PS_ETHERNET, inv._PS_EXTRA, inv._PS_FICHA,
-                  programas._PS):
-            g = antiguo.adaptar(g)
-            self.assertNotIn("[ordered]", g)
-            self.assertNotRegex(g, r"Get-ChildItem[^|\n]*-(File|Directory)")
-            self.assertLess(len(g), 30000)     # tope de Windows para una línea de órdenes
-
-    def test_informe_de_bateria(self):
-        with tempfile.TemporaryDirectory() as d:
-            crudo = json.dumps({"baterias": [{"modelo": "X", "fabricante": "Y", "diseno": 50000, "llena": 40000, "ciclos": 7}]})
-            bats = antiguo.baterias(lambda *a: crudo)
-            antiguo.informe_bateria(bats, os.path.join(d, "b.html"))
-            with open(os.path.join(d, "b.html"), encoding="utf-8") as fh:
-                self.assertIn("80 %", fh.read())
-        self.assertEqual(bats[0]["salud"], 80)
-        self.assertEqual(antiguo.baterias(lambda *a: ""), [])
 
 
 class Guardar(unittest.TestCase):

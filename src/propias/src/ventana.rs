@@ -1,15 +1,15 @@
-//! Ventana sencilla dibujada con GDI: funciona desde Windows 7, también sin el controlador de video.
+//! Ventana sencilla dibujada con GDI: funciona en cualquier Windows 10/11, también sin el controlador de video.
 //! Las medidas son "lógicas" (a 96 ppp) y se escalan solas a la pantalla.
 
-use crate::util::{ancho, argumento, funcion};
+use crate::util::{ancho, argumento};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const AZUL: u32 = 0x0b5ed7;
@@ -211,40 +211,7 @@ impl Lienzo<'_> {
 }
 
 unsafe fn escala(h: HWND) -> f32 {
-    static F: OnceLock<Option<unsafe extern "system" fn() -> isize>> = OnceLock::new();
-    match F.get_or_init(|| funcion("user32.dll", c"GetDpiForWindow")) {
-        Some(f) => {
-            let f: unsafe extern "system" fn(HWND) -> u32 = std::mem::transmute(*f);
-            f(h).max(96) as f32 / 96.0
-        }
-        None => escala_unica(),
-    }
-}
-
-/// Antes de Windows 10 (1607) hay una sola escala para todas las pantallas.
-unsafe fn escala_unica() -> f32 {
-    let dc = GetDC(null_mut());
-    let d = GetDeviceCaps(dc, LOGPIXELSX as _);
-    ReleaseDC(null_mut(), dc);
-    d.max(96) as f32 / 96.0
-}
-
-/// Que Windows no estire la ventana: en píxeles reales, con lo más nuevo que tenga este Windows.
-unsafe fn avisar_escala() {
-    if let Some(f) = funcion("user32.dll", c"SetProcessDpiAwarenessContext") {
-        let f: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(f);
-        f(-4); // PER_MONITOR_AWARE_V2
-    } else if let Some(f) = funcion("user32.dll", c"SetProcessDPIAware") {
-        f();
-    }
-}
-
-unsafe fn escala_de_pantalla(mon: HMONITOR) -> f32 {
-    let Some(f) = funcion("shcore.dll", c"GetDpiForMonitor") else { return escala_unica() };
-    let f: unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> i32 = std::mem::transmute(f);
-    let (mut dx, mut dy) = (96u32, 96u32);
-    f(mon, 0, &mut dx, &mut dy);
-    dx.max(96) as f32 / 96.0
+    GetDpiForWindow(h).max(96) as f32 / 96.0
 }
 
 unsafe fn hacer(h: HWND, a: Accion) {
@@ -424,7 +391,7 @@ unsafe fn icono() -> HICON {
 
 pub fn correr(op: Opciones, prog: Box<dyn Programa>) {
     unsafe {
-        avisar_escala();
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let inst = GetModuleHandleW(null());
         let clase = ancho("PruebasPropia");
         let wc = WNDCLASSW {
@@ -438,7 +405,9 @@ pub fn correr(op: Opciones, prog: Box<dyn Programa>) {
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(mon, &mut mi);
-        let e = escala_de_pantalla(mon);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let e = dx.max(96) as f32 / 96.0;
         let (estilo, x, y, w, h) = if op.completa {
             let r = mi.rcMonitor;
             (WS_POPUP, r.left, r.top, r.right - r.left, r.bottom - r.top)

@@ -125,11 +125,7 @@ pub fn memoria_libre_mb() -> u64 {
 /// Escribe y relee la memoria libre (deja 1,5 GB para Windows). No prueba la que usan Windows y los programas.
 pub fn ram(m: &Arc<Marcha>) {
     let libre = memoria_libre_mb();
-    let mut total = libre.saturating_sub(1536).max(libre / 3);
-    if cfg!(target_pointer_width = "32") {
-        total = total.min(900); // un programa de 32 bits no puede usar más de 2 GB
-        m.nota("Versión de 32 bits: prueba cerca de 1 GB a la vez".into());
-    }
+    let total = libre.saturating_sub(1536).max(libre / 3);
     let hilos = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) as u64;
     let cada = (total / hilos).max(1);
     for h in 0..hilos {
@@ -174,10 +170,9 @@ pub fn ram(m: &Arc<Marcha>) {
 // ------------------------------------------------------------------------------------------- tarjeta de video
 mod video {
     use super::*;
-    use std::ffi::c_void;
-    use std::ptr::null;
-    use windows::core::{s, Interface, Result, HRESULT, PCSTR};
+    use windows::core::{s, Interface, Result, PCSTR};
     use windows::Win32::Foundation::{E_FAIL, HMODULE};
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::*;
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -300,14 +295,9 @@ void vram(uint3 id : SV_DispatchThreadID) {
 
         fn programa(&self, entrada: PCSTR) -> Result<ID3D11ComputeShader> {
             unsafe {
-                // el Windows 7 sin actualizar no trae el 47: enlazado fijo, el programa ni abriría
-                let f = ["d3dcompiler_47.dll", "d3dcompiler_46.dll", "d3dcompiler_43.dll"].iter()
-                    .find_map(|d| crate::util::funcion(d, c"D3DCompile")).ok_or(E_FAIL)?;
-                type F = unsafe extern "system" fn(*const u8, usize, *const u8, *const c_void, *const c_void, PCSTR, PCSTR, u32, u32,
-                                                   *mut Option<ID3DBlob>, *mut Option<ID3DBlob>) -> HRESULT;
-                let f: F = std::mem::transmute(f);
                 let (mut cod, mut err) = (None, None);
-                f(CODIGO.as_ptr(), CODIGO.len(), null(), null(), null(), entrada, s!("cs_5_0"), 0, 0, &mut cod, &mut err).ok()?;
+                D3DCompile(CODIGO.as_ptr() as _, CODIGO.len(), None, None, None, entrada, s!("cs_5_0"), 0, 0, &mut cod,
+                           Some(&mut err))?;
                 let cod: ID3DBlob = cod.ok_or(E_FAIL)?;
                 let mut p = None;
                 let b = std::slice::from_raw_parts(cod.GetBufferPointer() as *const u8, cod.GetBufferSize());

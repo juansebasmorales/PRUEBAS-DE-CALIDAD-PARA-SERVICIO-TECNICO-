@@ -513,14 +513,13 @@ _k.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ct
                                  ctypes.POINTER(ctypes.c_size_t)]
 _k.IsWow64Process.argtypes = [wt.HANDLE, ctypes.POINTER(wt.BOOL)]
 _k.CloseHandle.argtypes = [wt.HANDLE]
-_k.GetCurrentProcess.restype = wt.HANDLE
 
 TVM_EXPAND, TVM_GETNEXTITEM, TVM_SELECTITEM, TVM_GETITEMW = 0x1102, 0x110A, 0x110B, 0x113E
 TVGN_ROOT, TVGN_NEXT, TVGN_CHILD, TVGN_FIRSTVISIBLE = 0, 1, 4, 5
 TVE_COLLAPSE, TVE_EXPAND = 1, 2
 
 
-class _TVITEMW(ctypes.Structure):   # con los punteros de este programa: el otro debe ser de los mismos bits
+class _TVITEMW(ctypes.Structure):   # 64 bits
     _fields_ = [("mask", wt.UINT), ("hItem", ctypes.c_void_p), ("state", wt.UINT), ("stateMask", wt.UINT),
                 ("pszText", ctypes.c_void_p), ("cchTextMax", ctypes.c_int), ("iImage", ctypes.c_int),
                 ("iSelectedImage", ctypes.c_int), ("cChildren", ctypes.c_int), ("lParam", ctypes.c_void_p)]
@@ -544,12 +543,9 @@ class _LectorArbol:
             raise OSError("no se pudo abrir el proceso")
         wow = wt.BOOL()
         _k.IsWow64Process(self.h, ctypes.byref(wow))
-        yo32, yo_wow = ctypes.sizeof(ctypes.c_void_p) == 4, wt.BOOL()
-        _k.IsWow64Process(_k.GetCurrentProcess(), ctypes.byref(yo_wow))
-        otro32 = bool(wow.value) or (yo32 and not yo_wow.value)   # en un Windows de 32 bits todos lo son
-        if otro32 != yo32:
+        if wow.value or ctypes.sizeof(ctypes.c_void_p) != 8:
             _k.CloseHandle(self.h)
-            raise OSError("proceso de otros bits")
+            raise OSError("proceso de 32 bits")
         self.mem = _k.VirtualAllocEx(self.h, None, 4096, 0x3000, 0x04)  # MEM_COMMIT|RESERVE, PAGE_READWRITE
         if not self.mem:
             _k.CloseHandle(self.h)

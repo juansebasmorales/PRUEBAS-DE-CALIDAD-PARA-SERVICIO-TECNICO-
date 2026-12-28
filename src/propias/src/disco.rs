@@ -13,8 +13,6 @@ const GEOMETRY_EX: u32 = 0x0007_00A0;
 const DEVICE_NUMBER: u32 = 0x002D_1080;
 const ATA_PASS: u32 = 0x0004_D02C;
 const SCSI_PASS: u32 = 0x0004_D004;
-/// Los punteros de las dos estructuras de abajo miden 4 bytes en la versión de 32 bits, y corren lo que sigue.
-const CORTO: bool = cfg!(target_pointer_width = "32");
 
 pub struct Mano(HANDLE);
 unsafe impl Send for Mano {}
@@ -290,33 +288,30 @@ pub fn interpretar_nvme(d: &mut Disco, b: &[u8]) {
 fn ata(h: &Mano, usb: bool, funcion: u8, orden: u8) -> Option<Vec<u8>> {
     let (medio, alto) = if orden == 0xB0 { (0x4F, 0xC2) } else { (0, 0) };
     if !usb {
-        // ATA_PASS_THROUGH_EX (48 bytes; 40 en 32 bits) + 512 de datos
-        let (largo, donde, tarea) = if CORTO { (40, 20, 32) } else { (48, 24, 40) };
-        let mut b = vec![0u8; largo + 512];
-        b[0] = largo as u8;
+        // ATA_PASS_THROUGH_EX de 64 bits: 48 bytes + 512 de datos
+        let mut b = vec![0u8; 48 + 512];
+        b[0] = 48;
         b[2] = 1 | 2; // DRDY + entrada de datos
         b[8..12].copy_from_slice(&512u32.to_le_bytes());
         b[12..16].copy_from_slice(&5u32.to_le_bytes());
-        b[donde..donde + 4].copy_from_slice(&(largo as u32).to_le_bytes());
-        b[tarea..tarea + 8].copy_from_slice(&[funcion, 1, 1, medio, alto, 0xA0, orden, 0]);
+        b[24..32].copy_from_slice(&48u64.to_le_bytes());
+        b[40..48].copy_from_slice(&[funcion, 1, 1, medio, alto, 0xA0, orden, 0]);
         let e = b.clone();
         let n = ioctl(h, ATA_PASS, &e, &mut b)?;
-        // el registro de estado vuelve en el penúltimo byte: bit 0 = la orden falló
-        return (n >= largo + 512 && b[tarea + 6] & 1 == 0).then(|| b[largo..].to_vec());
+        // el registro de estado vuelve en +46: bit 0 = la orden falló
+        return (n >= 48 + 512 && b[46] & 1 == 0).then(|| b[48..].to_vec());
     }
     // USB: la misma orden dentro de un ATA PASS-THROUGH(16) de SCSI (SAT)
-    // SCSI_PASS_THROUGH: largo, dónde va el desplazamiento de los datos, el del aviso y la orden
-    let (largo, donde, aviso, cdb) = if CORTO { (44, 20, 24, 28) } else { (56, 24, 32, 36) };
-    let mut b = vec![0u8; 88 + 512];
-    b[0] = largo;
+    let mut b = vec![0u8; 56 + 32 + 512];
+    b[0] = 56;
     b[6] = 16;
     b[7] = 32;
     b[8] = 1; // entrada de datos
     b[12..16].copy_from_slice(&512u32.to_le_bytes());
     b[16..20].copy_from_slice(&5u32.to_le_bytes());
-    b[donde..donde + 4].copy_from_slice(&88u32.to_le_bytes());
-    b[aviso..aviso + 4].copy_from_slice(&(largo as u32).to_le_bytes());
-    b[cdb..cdb + 16].copy_from_slice(&[0x85, 4 << 1, 0x0E, 0, funcion, 0, 1, 0, 1, 0, medio, 0, alto, 0xA0, orden, 0]);
+    b[24..32].copy_from_slice(&88u64.to_le_bytes());
+    b[32..36].copy_from_slice(&56u32.to_le_bytes());
+    b[36..52].copy_from_slice(&[0x85, 4 << 1, 0x0E, 0, funcion, 0, 1, 0, 1, 0, medio, 0, alto, 0xA0, orden, 0]);
     let e = b.clone();
     let n = ioctl(h, SCSI_PASS, &e, &mut b)?;
     (n >= 88 + 512 && b[2] == 0).then(|| b[88..].to_vec())

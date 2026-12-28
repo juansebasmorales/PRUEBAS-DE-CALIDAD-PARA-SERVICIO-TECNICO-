@@ -19,18 +19,17 @@ import tkinter as tk
 import traceback
 from tkinter import filedialog, messagebox, ttk
 
-import detectar
 import inventario as inv
 import pagina
 import pagina_ui
 
-VERSION = "1.9"
+VERSION = "2.0"
 
 if "__compiled__" in globals():
     BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
 else:
     BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PROPIAS = os.path.join(BASE, "ProgramData", detectar.CARPETA_PROPIAS)
+PROPIAS = os.path.join(BASE, "ProgramData", "PROPIAS")
 RAIZ = os.path.join(BASE, "Levantamientos")
 CONFIG = os.path.join(BASE, "config.json")     # el mismo de PRUEBAS: la clave de la página se configura una sola vez
 
@@ -547,8 +546,7 @@ class App:
         self.btn_guardar.configure(text="ACTUALIZAR EQUIPO")
         quien = f" por {d['tecnico']}" if d.get("tecnico") else ""
         cuando = f" el {pagina.fecha_corta(d['fecha'])}" if d.get("fecha") else ""
-        como = f"lo levantaron{cuando}{quien}" if cuando or quien else "lo agregaron a mano y falta levantarlo"
-        self.estado(f"Este equipo ya está en la página: {como}. "
+        self.estado(f"Este equipo ya está en la página: lo levantaron{cuando}{quien}. "
                     + (self._falta(d.get("tiene") or []) or "Al guardar se actualiza."), AZUL)
 
     def _poner_fotos(self, fotos):
@@ -656,7 +654,7 @@ class App:
     def _probar(self, cual):
         exe = os.path.join(PROPIAS, PRUEBAS_PROPIAS[cual])
         if not os.path.isfile(exe):
-            self.estado(f"Falta {PRUEBAS_PROPIAS[cual]} en ProgramData\\{detectar.CARPETA_PROPIAS}: actualiza la memoria.", "#d93025")
+            self.estado(f"Falta {PRUEBAS_PROPIAS[cual]} en ProgramData\\PROPIAS: actualiza la memoria.", "#d93025")
             return
         if not self._es_pc():
             self.estado("«Probar» es para este PC. En los demás equipos marca el resultado a mano.", "#b06000")

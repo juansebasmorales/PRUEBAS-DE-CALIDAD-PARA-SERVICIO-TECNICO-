@@ -5,6 +5,7 @@ Compila PRUEBAS.exe y LEVANTAMIENTO.exe (un solo archivo cada uno) con Nuitka.
     py construir_exe.py --win7      los de Windows 7 (32 bits), con el nombre «... Windows 7.exe» y ProgramData\\PROPIAS32
 
 Necesita (una vez):  py -m pip install nuitka pillow zstandard   y Rust (https://rustup.rs, versión gnu)
+El de Windows 7 sale de src_win7, separado de src (el de 64 bits).
 Primero compila los programas propios de src\\propias y los deja en ProgramData\\PROPIAS (solo eso: --propias).
 Solo uno de los dos: --pruebas o --levantamiento.
 Los de Windows 7 necesitan las últimas versiones que lo admiten: Python 3.8 de 32 bits en PY_WIN7 (con nuitka, pillow 10.4.0 y
@@ -22,12 +23,13 @@ import sys
 import time
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(APP_DIR, "src")
-ICONO = os.path.join(SRC, "pruebas.ico")
 BUILD = os.path.join(APP_DIR, "build")
 WIN7 = "--win7" in sys.argv
+# el de Windows 7 es un programa aparte, con su propio código: lo que se cambie ahí no toca al de 64 bits, que ya funciona
+SRC = os.path.join(APP_DIR, "src_win7" if WIN7 else "src")
 PY_WIN7 = r"D:\Herramientas\Python38-32\python.exe"
 RUST_WIN7 = "+1.77.2-i686-pc-windows-gnu"
+ICONO = os.path.join(SRC, "pruebas.ico")
 
 
 # nombre del .exe -> (código, descripción, pide administrador siempre). LEVANTAMIENTO lo pide él mismo: en el equipo de una

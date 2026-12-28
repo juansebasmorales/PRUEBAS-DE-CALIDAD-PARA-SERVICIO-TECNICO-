@@ -30,7 +30,7 @@ import pagina_ui
 import reporte
 import ventanas as win
 
-VERSION = "24.5"
+VERSION = "24.6"
 
 if "__compiled__" in globals():
     BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -93,14 +93,6 @@ PROPIAS = {
     "estres_ram": ("Esfuerzo", "--resultado", "estres_ram.json"),
     "estres_gpu": ("Esfuerzo", "--resultado", "estres_gpu.json"),
     "estres_vram": ("Esfuerzo", "--resultado", "estres_vram.json"),
-}
-# antes de Windows 10 no hay «Configuración»: la ventana del Panel de control que muestra lo mismo (la cámara no tiene)
-PANEL = {
-    "ms-settings:batterysaver": ["/name", "Microsoft.PowerOptions"],
-    "ms-settings:network-ethernet": ["ncpa.cpl"],
-    "ms-settings:network-wifi": ["ncpa.cpl"],
-    "ms-settings:bluetooth": ["bthprops.cpl"],
-    "ms-settings:activation": ["/name", "Microsoft.System"],
 }
 HWMONITOR_EXES = {"hwmonitor_x64.exe", "hwmonitor_x32.exe", "hwmonitorportable.exe", "hwmonitor.exe"}
 # herramientas que muestran un aviso al abrir (evaluación, actualización) que se cierra solo antes de la foto
@@ -568,13 +560,6 @@ class App:
         val = self.cfg["herramientas"].get(clave) or [""]
         r = val[0]
         r = r if os.path.isabs(r) or not r else os.path.join(HERR, r)
-        if detectar.DE_32:
-            if clave == "temperatura" and self._es_propia(r):
-                r = os.path.join(HERR, ANTERIORES[clave][0])   # el controlador propio es solo de 64 bits
-            elif self._es_propia(r):
-                r = os.path.join(HERR, detectar.CARPETA_PROPIAS, os.path.basename(r))
-            elif clave == "cdi":
-                r = r.replace("DiskInfo64.exe", "DiskInfo32.exe")
         if clave in ANTERIORES and self._es_propia(r) and not os.path.isfile(r):
             r = os.path.join(HERR, ANTERIORES[clave][0])
         if clave == "hdtune" and r:
@@ -589,7 +574,7 @@ class App:
 
     @staticmethod
     def _es_propia(ruta: str) -> bool:
-        return os.path.normcase(os.path.dirname(ruta)) in [os.path.normcase(os.path.join(HERR, c)) for c in ("PROPIAS", "PROPIAS32")]
+        return os.path.normcase(ruta).startswith(os.path.normcase(os.path.join(HERR, "PROPIAS") + os.sep))
 
     def _propia(self, clave: str) -> bool:
         """La prueba usa un programa propio y está en la memoria."""
@@ -1212,7 +1197,7 @@ class App:
               "Se aprueba sola.", poll=self._poll_touchpad),
             P("pantalla", "Pantalla", "Revisa píxeles muertos, manchas y fugas de luz en cada color.", "pantalla"),
             P("camara", "Cámara web", "Comprueba que se vea la imagen. La foto queda con la vista de la cámara.",
-              "" if detectar.ANTIGUO else "microsoft.windows.camera:", auto=self._auto_camara),
+              "microsoft.windows.camera:", auto=self._auto_camara),
             P("microfono", "Micrófono", "Graba unos segundos y reproduce.", "microfono"),
             P("sonido", "Parlantes", "Escucha el parlante izquierdo y el derecho.", "sonido"),
             P("jack", "Jack de audio (audífonos)", "Conecta audífonos y comprueba que se escuche por ellos.",
@@ -1580,9 +1565,6 @@ class App:
                 return False
         if self._es_de_windows(destino):
             try:
-                if detectar.ANTIGUO and destino in PANEL:
-                    subprocess.Popen(["control.exe", *PANEL[destino]])
-                    return True
                 os.startfile(destino)
                 return True
             except OSError:
@@ -1598,8 +1580,7 @@ class App:
                 except OSError as exc:
                     if getattr(exc, "winerror", None) != 740:  # 740 = pide administrador: que Windows pregunte
                         raise
-                    return ctypes.windll.shell32.ShellExecuteW(None, "open", ruta, subprocess.list2cmdline(args),
-                                                               os.path.dirname(ruta), 1) > 32
+                    os.startfile(ruta, "open", subprocess.list2cmdline(args), os.path.dirname(ruta))
             else:
                 os.startfile(ruta)
             return True
@@ -1671,8 +1652,6 @@ class App:
         self.ev_hw.wait(60)
         if not self.hw.get("camara"):
             return None, "⚠ Windows no detecta ninguna cámara."
-        if detectar.ANTIGUO:
-            return None, "Este Windows no trae programa de cámara: ábrela con el del fabricante."
         return None, ""
 
     def _auto_carga(self):

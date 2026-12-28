@@ -1,21 +1,11 @@
 //! Texto UTF-16, JSON, registro de Windows y permisos de administrador.
 
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 
 pub fn ancho(t: &str) -> Vec<u16> {
     t.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// Función que no está en todos los Windows (el 7 no tiene varias): si se enlazara fija, el programa ni abriría.
-/// Quien la llama la convierte a su tipo.
-pub fn funcion(dll: &str, nombre: &std::ffi::CStr) -> Option<unsafe extern "system" fn() -> isize> {
-    unsafe {
-        let h = LoadLibraryW(ancho(dll).as_ptr());
-        if h.is_null() { None } else { GetProcAddress(h, nombre.as_ptr() as _) }
-    }
 }
 
 /// Texto UTF-16 hasta el primer cero.
@@ -100,7 +90,7 @@ impl Drop for Clave {
 impl Clave {
     pub fn abrir(ruta: &str) -> Option<Clave> {
         let mut h: HKEY = null_mut();
-        let r = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, ancho(ruta).as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut h) };
+        let r = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, ancho(ruta).as_ptr(), 0, KEY_READ, &mut h) };
         (r == 0).then_some(Clave(h))
     }
 

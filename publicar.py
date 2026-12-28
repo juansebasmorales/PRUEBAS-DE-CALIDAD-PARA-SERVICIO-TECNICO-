@@ -32,7 +32,7 @@ PUBLICADO = os.path.join(APP_DIR, "build", "publicado.json")
 # Lo que NO se publica: privado (Informes, config, Wi-Fi), desarrollo, y lo que cada equipo modifica al usarse
 # (si se publicara, el actualizador lo volvería a bajar cada vez).
 EXCLUIR = [
-    ".git/*", "build/*", "src/*", "Informes/*", "Levantamientos/*", "__pycache__/*", "*.pyc", "*.py",
+    ".git/*", "build/*", "src/*", "src_win7/*", "Informes/*", "Levantamientos/*", "__pycache__/*", "*.pyc", "*.py",
     "config.json", "version.json", ".actualizacion_cache.json", ".gitignore", ".gitattributes", "desktop.ini",
     "PRUEBAS*_viejo*.exe", "LEVANTAMIENTO*_viejo*.exe", "*.viejo", "*.descarga", "ACTUALIZAR.nuevo", "PRUEBAS v21.BAT", "PROMPT_PAGINA*.md",
     "ProgramData/WIFI.xml",

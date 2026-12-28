@@ -1,4 +1,4 @@
-# PRUEBAS v24.5 — recorrido de diagnóstico con evidencia automática
+# PRUEBAS v24.6 — recorrido de diagnóstico con evidencia automática
 
 `PRUEBAS.exe` guía al técnico por todas las pruebas de un equipo, **detecta sola** todo lo que se puede detectar
 y **toma una foto de la pantalla** como evidencia de cada prueba. Al terminar deja el checklist en HTML con las
@@ -61,7 +61,7 @@ En Windows 10 y 11 de 64 bits se usan los normales.
 - **Cámara**: Windows 7 no trae programa de cámara; se abre el del fabricante.
 - La memoria se actualiza desde un PC con Windows 10 u 11: `ACTUALIZAR.bat` no corre en Windows 7.
 - Si al abrir dice que falta `api-ms-win-crt-runtime-l1-1-0.dll`, al Windows le falta la actualización KB2999226 de Microsoft.
-- Código: `src\antiguo.py` tiene con WMI las órdenes de PowerShell que el Windows 7 no trae.
+- Es un programa aparte: su código está en `src_win7`, y lo que se cambie ahí no toca al de 64 bits (`src`). `src_win7\antiguo.py` tiene con WMI las órdenes de PowerShell que el Windows 7 no trae.
 
 ## Cómo funciona
 

@@ -10,8 +10,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import ssl
-import sys
 import threading
 import time
 import unicodedata
@@ -57,21 +55,6 @@ RELLENO = re.compile(r"^(to be filled.*|default string|system serial number|not 
                      r"0+|1234567890?|123456789|serial|chassis serial number|\s*)$", re.I)
 
 
-
-def _contexto() -> ssl.SSLContext:
-    """El Windows 7 puede no tener los certificados raíz de hoy: su compilación los lleva al lado (certificados.pem)."""
-    c = ssl.create_default_context()
-    if sys.version_info < (3, 9):
-        try:
-            c.load_verify_locations(os.path.join(os.path.dirname(os.path.abspath(__file__)), "certificados.pem"))
-        except OSError:
-            pass
-    return c
-
-
-CONTEXTO = _contexto()
-
-
 # ------------------------------------------------------------------------------------------- errores
 class ErrorPagina(Exception):
     """codigo = HTTP (0 = sin conexión). 'reintentar' = vale la pena volver a intentar con el mismo envío."""
@@ -109,7 +92,7 @@ def llamar(clave: str, accion: str, **campos) -> dict:
     req = urllib.request.Request(API, data=cuerpo, method="POST",
                                  headers={"Content-Type": "application/json", "User-Agent": f"{PROGRAMA}"})
     try:
-        with urllib.request.urlopen(req, timeout=45, context=CONTEXTO) as r:
+        with urllib.request.urlopen(req, timeout=45) as r:
             texto = r.read()
     except urllib.error.HTTPError as e:
         try:
@@ -139,7 +122,7 @@ def subir(url: str, ruta: str, tipo: str) -> None:
         datos = fh.read()
     req = urllib.request.Request(url, data=datos, method="PUT", headers={"Content-Type": tipo})
     try:
-        with urllib.request.urlopen(req, timeout=180, context=CONTEXTO) as r:
+        with urllib.request.urlopen(req, timeout=180) as r:
             if r.status not in (200, 201):
                 raise ErrorPagina(r.status, "No se pudo subir el archivo")
     except urllib.error.HTTPError as e:

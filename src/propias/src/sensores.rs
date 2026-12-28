@@ -1,9 +1,10 @@
 //! Lo que Windows deja leer sin controlador propio: temperatura de la GPU, zonas térmicas de la placa, uso y
 //! rendimiento del procesador. La temperatura de los núcleos de la CPU necesita un controlador firmado: no se inventa.
 
-use crate::util::{ancho, de_ancho, funcion};
+use crate::util::{ancho, de_ancho};
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Performance::*;
 
 #[repr(C)]
@@ -53,8 +54,10 @@ type FCerrar = unsafe extern "system" fn(*const u32) -> i32;
 pub fn gpus() -> Vec<Gpu> {
     let mut v = Vec::new();
     unsafe {
-        let (Some(a), Some(b), Some(c)) = (funcion("gdi32.dll", c"D3DKMTEnumAdapters2"), funcion("gdi32.dll", c"D3DKMTQueryAdapterInfo"),
-                                          funcion("gdi32.dll", c"D3DKMTCloseAdapter")) else { return v };
+        let gdi = LoadLibraryW(ancho("gdi32.dll").as_ptr());
+        let (Some(a), Some(b), Some(c)) = (GetProcAddress(gdi, c"D3DKMTEnumAdapters2".as_ptr() as _),
+                                          GetProcAddress(gdi, c"D3DKMTQueryAdapterInfo".as_ptr() as _),
+                                          GetProcAddress(gdi, c"D3DKMTCloseAdapter".as_ptr() as _)) else { return v };
         let (enumerar, consultar, cerrar): (FEnum, FConsulta, FCerrar) =
             (std::mem::transmute(a), std::mem::transmute(b), std::mem::transmute(c));
         let mut lista = [Adaptador::default(); 16];
