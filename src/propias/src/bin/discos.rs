@@ -1,6 +1,7 @@
 //! Discos: estado (SMART / NVMe), velocidad de lectura y escritura, y superficie, todo en una ventana.
 //!   --json archivo     sin ventana: deja el estado de los discos para PRUEBAS
 //!   --fotos carpeta    con --json: deja además una foto del estado de cada disco interno (disco-1.bmp...)
+//!   --medir carpeta      sin ventana: lectura y escritura de cada SSD interno, con su foto (velocidad-1.bmp...)
 //!   --prueba archivo   mide solo todos los SSD internos y al final deja el resultado (la ventana queda abierta)
 //!   --disco N          muestra el disco interno N (1, 2...)
 #![windows_subsystem = "windows"]
@@ -317,7 +318,8 @@ impl App {
                            gy as f32 + gh as f32 * (1.0 - *v / techo as f32))).collect();
         l.lineas(&pts, 0x4da3ff, 2);
         if p.curva.is_empty() {
-            l.texto(gx, gy, gw, gh, if p.corriendo { "" } else { "Pulsa «Medir lectura y escritura»" }, 15, false, 0x9fb3c8,
+            l.texto(gx, gy, gw, gh, if p.corriendo { "" } else if p.hecha { "Sin gráfica: necesita administrador" }
+                    else { "Pulsa «Medir lectura y escritura»" }, 15, false, 0x9fb3c8,
                     Lado::Centro);
         }
         let vel = |x: Option<f64>| x.map_or("—".to_string(), |x| format!("{x:.1} MB/s"));
@@ -403,6 +405,17 @@ fn main() {
                 let alto = 350 + 22 * a.discos[i].atributos.len().clamp(1, 40) as i32;
                 foto(&mut a, 900, alto, &format!("{c}\\disco-{}.bmp", i + 1));
             }
+        }
+        return;
+    }
+    if let Some(c) = argumento("--medir") {
+        let discos: Vec<Disco> = listar().into_iter().filter(|d| medible(d) && d.bus != "Otro" && d.salud != Salud::Malo).collect();
+        let pruebas = discos.iter().map(|_| Arc::new(Control::default())).collect();
+        let mut a = App { discos, pruebas, sel: 0, desde: 0, rx: None, cola: vec![], pestana: Pestana::Velocidad, resultado: None };
+        for i in 0..a.discos.len() {
+            a.sel = i;
+            velocidad(&a.discos[i], &a.pruebas[i], true);
+            foto(&mut a, 900, 740, &format!("{c}\\velocidad-{}.bmp", i + 1));
         }
         return;
     }

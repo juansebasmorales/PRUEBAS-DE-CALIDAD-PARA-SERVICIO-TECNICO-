@@ -90,14 +90,19 @@ procesador pone el controlador PawnIO unos segundos y lo quita, solo si hay perm
 - En `Levantamientos\<Empresa>\` quedan la ficha PDF de cada equipo, el reporte general en PDF y el inventario para Excel.
 - `Programas <Empresa>.csv`: un renglón por programa y equipo. Marca los que necesitan licencia, los que ya no tienen soporte
   y los de acceso remoto. **Nunca guarda claves de producto**, solo el tipo y el estado de cada licencia.
-- **Evidencia automática**: la foto del estado de los discos, la de temperaturas y las de teclado y sonido cuando se prueban con
+- **Evidencia automática**: la foto del estado de los discos, la de lectura y escritura de cada SSD (nunca HDD; corre sola mientras
+  se llena la ficha, y si se guarda antes espera a que termine), la de temperaturas y las de teclado y sonido cuando se prueban con
   **Probar**. Las dibuja cada programa propio en un archivo (`--foto`, `--fotos`): nunca se captura la pantalla del equipo.
 - **Fotos**: además, hasta 9 del técnico (JPG o PNG): estado físico, etiqueta, pantalla o daños. Se reducen y se les quita la
   ubicación. Todas van dentro de la ficha PDF; a la página suben también sueltas las que quepan.
 - A la página sube cada equipo con su ficha, el informe completo de hardware y sus fotos (máximo 10 archivos), y después el
   reporte general de la orden con las tablas de Excel (`poliza_reporte`). Si la página no lo recibe, queda pendiente.
+  Las fotos no pasan de unos 300 KB. **Hay que enviar todo antes de marcar la orden como realizada.**
 - Al guardar se envía solo a la página (pide el PIN una vez por apertura). Si no se pudo, dice **SIN ENVIAR** y por qué, y avisa
   otra vez al cerrar.
+- **Equipo ya levantado**: lo reconoce por la serie (o por la placa), abre su ficha y dice qué le falta: foto de discos, de
+  temperaturas o informe. **ACTUALIZAR EQUIPO** lo sube; no crea otro. Si lo levantó un compañero con otra memoria, se le pregunta
+  a la página (`poliza_buscar`) y se llena con lo que él escribió.
 - **+ Otro equipo**: router, módem, switch, impresora, UPS, cámara y demás, que no abren el programa. Se escribe marca, modelo y
   serie (o un código de inventario) y se le pueden poner fotos. **Volver a este PC** regresa al detectado.
 - Arriba se ve cuántos equipos hay en **esta memoria** y cuántos lleva la orden entre **todas** (lo que dijo la página y a qué

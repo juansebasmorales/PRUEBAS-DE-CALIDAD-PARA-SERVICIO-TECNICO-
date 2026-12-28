@@ -141,6 +141,17 @@ def _bateria() -> dict:
     return {k: b.get(k) for k in ("salud", "diseno_mwh", "actual_mwh", "ciclos")} if b else {}
 
 
+def _jpeg(img, tope: int = 300_000) -> bytes:
+    """JPEG que no pasa de 'tope': la página tiene poco espacio y cada equipo lleva hasta 10 archivos por visita."""
+    while True:
+        for calidad in (85, 75, 65, 55):
+            b = io.BytesIO()
+            img.save(b, "JPEG", quality=calidad, optimize=True)
+            if b.tell() <= tope:
+                return b.getvalue()
+        img = img.resize((max(1, img.width * 3 // 4), max(1, img.height * 3 // 4)))
+
+
 def captura(rutas: list[str]) -> bytes:
     """Las imágenes que dejó un programa propio, una debajo de otra, en un solo JPEG. b"" si no dejó ninguna."""
     from PIL import Image
@@ -158,9 +169,7 @@ def captura(rutas: list[str]) -> bytes:
     for i in imgs:
         todo.paste(i, (0, y))
         y += i.height
-    b = io.BytesIO()
-    todo.save(b, "JPEG", quality=85)
-    return b.getvalue()
+    return _jpeg(todo, 300_000 * max(1, len(imgs) // 2))     # con muchos discos, que se siga leyendo
 
 
 def informe_hardware(exe: str, titulo: str) -> bytes:
@@ -174,6 +183,26 @@ def informe_hardware(exe: str, titulo: str) -> bytes:
                 return fh.read()
         except (OSError, ValueError, subprocess.TimeoutExpired):
             return b""
+
+
+def tiene_ssd(eq: dict) -> bool:
+    return any(d["tipo"] == "SSD" and d["salud"] != "Malo" for d in eq.get("discos") or [])
+
+
+def medir_ssd(exe: str, al_abrir=lambda proceso: None) -> bytes:
+    """Prueba de lectura y escritura de los SSD (nunca HDD), en una foto. Si se corta, Windows borra solo su archivo temporal."""
+    with tempfile.TemporaryDirectory(prefix="levantamiento_") as d:
+        try:
+            p = subprocess.Popen([exe, "--medir", d, "--sin-admin"], creationflags=detectar.SIN_VENTANA)
+            al_abrir(p)
+            try:
+                p.wait(420)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(10)
+        except (OSError, subprocess.TimeoutExpired):
+            return b""
+        return captura([os.path.join(d, f"velocidad-{n}.bmp") for n in range(1, 9)])
 
 
 def equipo_manual(tipo: str, marca: str, modelo: str, serie: str) -> dict:
@@ -401,7 +430,8 @@ def _escribir(ruta: str, datos: dict) -> None:
 
 MAX_ARCHIVOS = 10     # los que acepta la página por equipo
 MAX_FOTOS = 9         # las del técnico: todas van dentro de la ficha, y aparte las que quepan
-EVIDENCIAS = (("discos", "Estado de los discos"), ("temperaturas", "Temperaturas"), ("teclado", "Prueba de teclado"),
+EVIDENCIAS = (("discos", "Estado de los discos"), ("velocidad", "Lectura y escritura del SSD"),
+              ("temperaturas", "Temperaturas"), ("teclado", "Prueba de teclado"),
               ("sonido", "Prueba de sonido"))
 
 
@@ -413,9 +443,19 @@ def foto_liviana(ruta: str) -> bytes:
         img.thumbnail((1600, 1600))
         limpia = Image.new("RGB", img.size)     # solo los puntos: nada de lo que traiga pegado el archivo
         limpia.paste(img)
-        b = io.BytesIO()
-        limpia.save(b, "JPEG", quality=82)
-    return b.getvalue()
+    return _jpeg(limpia)
+
+
+def _para_ficha(b: bytes) -> bytes:
+    """Más pequeña: la foto completa ya sube aparte. La que no se pueda leer queda igual y la ficha lo dice."""
+    from PIL import Image
+    try:
+        with Image.open(io.BytesIO(b)) as img:
+            img = img.convert("RGB")
+            img.thumbnail((1000, 1000))
+            return _jpeg(img, 120_000)
+    except OSError:
+        return b
 
 
 class Empresa:
@@ -510,7 +550,7 @@ class Empresa:
         """Todo lo que va en la ficha: la evidencia de las pruebas y las fotos del técnico."""
         ev = self.leer_evidencias(f)
         return ([(nombre, ev[k]) for k, nombre in EVIDENCIAS if k in ev]
-                + [(f"Foto {n}", b) for n, b in enumerate(self.leer_fotos(f), 1)])
+                + [(f"Foto {n}", _para_ficha(b)) for n, b in enumerate(self.leer_fotos(f), 1)])
 
     def _guardar_fotos(self, f: dict, fotos: list[bytes], evidencias: dict[str, bytes]) -> None:
         for k, b in evidencias.items():
@@ -858,6 +898,20 @@ def clientes(clave: str, texto: str = "") -> list[dict]:
     return pagina.llamar(clave, "poliza_clientes", texto=texto.strip()).get("clientes", [])
 
 
+def buscar_en_pagina(clave: str, destino: dict, eq: dict) -> dict:
+    """Lo que la página ya sabe del equipo (lo pudo levantar un compañero con otra memoria): {fecha, tecnico, ficha, revision,
+    tiene}. {} si no está."""
+    r = pagina.llamar(clave, "poliza_buscar", **destino, programa=PROGRAMA, serie=eq["serie"], marca=eq["marca"], huella=eq["huella"])
+    return r.get("equipo") or {}
+
+
+def falta_subir(tiene, ev: dict[str, bytes], informe: bytes) -> list[str]:
+    """La evidencia que hay ahora y que el equipo no tenía."""
+    nombres = {"discos": "foto de los discos", "velocidad": "prueba de lectura y escritura", "temperaturas": "foto de temperaturas"}
+    return [n for k, n in nombres.items() if ev.get(k) and k not in tiene] + (
+        ["informe de hardware"] if informe and "informe" not in tiene else [])
+
+
 def con_destino(f: dict) -> bool:
     return bool((f.get("orden") or {}).get("orden") or (f.get("cliente") or {}).get("id"))
 
@@ -960,14 +1014,17 @@ def _subir(clave: str, r: dict, envio_id: str, archivos: list) -> dict:
 
 # el reporte general de cada orden (o empresa) se rehace y se sube cuando cambian sus equipos. Van en su propio archivo:
 # empresa.json lo puede estar cambiando la ventana mientras se envía
-def reportes_pendientes(emp: Empresa) -> list[dict]:
-    return _leer(os.path.join(emp.carpeta, "reportes.json")).get("pendientes") or []
+def reportes_pendientes(emp: Empresa, solo_nuevos: bool = False) -> list[dict]:
+    """'solo_nuevos': sin los que la página rechazó (esos, solo con el botón o cuando cambien sus equipos)."""
+    d = _leer(os.path.join(emp.carpeta, "reportes.json"))
+    return (d.get("pendientes") or []) + ([] if solo_nuevos else d.get("rechazados") or [])
 
 
 def anotar_reporte(emp: Empresa, destino: dict) -> None:
-    p = reportes_pendientes(emp)
-    if destino not in p:
-        _escribir(os.path.join(emp.carpeta, "reportes.json"), {"pendientes": p + [destino]})
+    nuevos = reportes_pendientes(emp, True)
+    malos = [d for d in reportes_pendientes(emp) if d not in nuevos and d != destino]
+    _escribir(os.path.join(emp.carpeta, "reportes.json"),
+              {"pendientes": nuevos + [destino] * (destino not in nuevos), "rechazados": malos})
 
 
 def del_destino(emp: Empresa, destino: dict) -> list[dict]:
@@ -1025,10 +1082,12 @@ def id_memoria(ruta: str) -> str:
     return hashlib.sha256(f"memoria {n.value}".encode()).hexdigest()[:12] if n.value else ""
 
 
-def enviar_reportes(clave: str, emp: Empresa, pc: str, tecnico: str, version: str) -> list[str]:
+def enviar_reportes(clave: str, emp: Empresa, pc: str, tecnico: str, version: str, solo_nuevos: bool = False) -> list[str]:
     """Sube el reporte general y las tablas de Excel de cada orden con equipos nuevos. -> avisos; lo que falle sigue pendiente."""
     avisos, faltan = [], []
-    for destino in reportes_pendientes(emp):
+    enviar_ahora = reportes_pendientes(emp, solo_nuevos)
+    malos = [d for d in reportes_pendientes(emp) if d not in enviar_ahora]
+    for destino in enviar_ahora:
         fichas = del_destino(emp, destino)
         if not fichas:
             continue
@@ -1042,12 +1101,14 @@ def enviar_reportes(clave: str, emp: Empresa, pc: str, tecnico: str, version: st
                 archivos.append(({"nombre": nombre, "tipo": tipo, "tam": os.path.getsize(ruta)}, ruta))
             envio = str(uuid.uuid4())
             try:
+                # la fecha es la del último equipo, no la del envío: así entra aunque ya hayan cerrado la orden
                 r = pagina.llamar(clave, "poliza_reporte", **destino, empresa=emp.nombre, envio_id=envio, pc=pc, memoria=id_memoria(emp.carpeta), programa=PROGRAMA,
-                                  version=version, fecha=time.strftime("%Y-%m-%d %H:%M:%S"), tecnico=tecnico, equipos=len(fichas),
+                                  version=version, fecha=max(f["fecha"] for f in fichas), tecnico=tecnico, equipos=len(fichas),
                                   archivos=[a for a, _r in archivos])
-                _subir(clave, r, envio, archivos)
+                if _subir(clave, r, envio, archivos).get("rechazados"):
+                    avisos.append("La página no aceptó algún archivo del reporte general")
             except pagina.ErrorPagina as e:
-                faltan.append(destino)
+                (malos if e.codigo in RECHAZO else faltan).append(destino)
                 avisos.append(f"El reporte general no subió y queda pendiente ({error_texto(e).rstrip('.')})")
-    _escribir(os.path.join(emp.carpeta, "reportes.json"), {"pendientes": faltan})
+    _escribir(os.path.join(emp.carpeta, "reportes.json"), {"pendientes": faltan, "rechazados": malos})
     return avisos

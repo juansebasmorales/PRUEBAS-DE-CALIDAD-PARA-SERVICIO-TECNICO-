@@ -27,6 +27,8 @@ class Pagina(BaseHTTPRequestHandler):
     """Cumple el contrato propuesto: listar y buscar (los de siempre), poliza_equipo, PUT del archivo y poliza_confirmar."""
     equipos, envios, archivos, cortar, rechazados = {}, {}, {}, False, []
     con_reporte, reportes = True, []
+    conocido = {"fecha": "2026-12-28 09:00:00", "tecnico": "Compañero", "tiene": ["ficha"], "revision": {"pantalla": "Bien"},
+                "ficha": {"codigo": "INV-7", "area": "Ventas", "estado_fisico": "Regular", "tipo": "Portátil"}}
 
     def log_message(self, *a):
         pass
@@ -54,7 +56,7 @@ class Pagina(BaseHTTPRequestHandler):
                 o for o in ORDENES + ([] if d.get("programa") == "LEVANTAMIENTO" else [EQUIPO_1])
                 if q.lstrip("ODS-0") in o["orden"]]})
         if d["accion"] == "poliza_clientes":
-            return self._json(200, {"ok": True, "clientes": [{"id": "c1", "nombre": "Empresa Demo S.A.S.", "poliza": None}]})
+            return self._json(200, {"ok": True, "clientes": [{"id": "c1", "nombre": "Empresa Demo S.A.S.", "poliza": None, "equipos": 5}]})
         if d["accion"] == "poliza_equipo":
             if Pagina.cortar:
                 return self._json(503, {"ok": False, "motivo": "caída"})
@@ -68,6 +70,8 @@ class Pagina(BaseHTTPRequestHandler):
             url = f"http://127.0.0.1:{self.server.server_port}/{d['envio_id']}"
             faltan = {str(i): f"{url}-{i}" for i in range(len(d["archivos"])) if f"{d['envio_id']}-{i}" not in Pagina.archivos}
             return self._json(200, {"ok": True, "equipo_id": "e" + k[1], "resultado": r, "subir": faltan})
+        if d["accion"] == "poliza_buscar":
+            return self._json(200, {"ok": True, "equipo": Pagina.conocido if d["serie"] == "PFDEMO01" else None})
         if d["accion"] == "poliza_reporte" and Pagina.con_reporte:
             Pagina.reportes.append(d)
             Pagina.envios[d["envio_id"]] = [a["tam"] for a in d["archivos"]]
@@ -278,6 +282,14 @@ class Guardar(unittest.TestCase):
         self.guardar(equipo())
         self.assertTrue(os.path.exists(self.emp.ruta_foto(f2, f2["fotos"][0])))
 
+    def test_fotos_de_300_kb_como_mucho(self):
+        from PIL import Image
+        ruta = os.path.join(self.tmp.name, "ruido.png")
+        Image.frombytes("RGB", (1600, 1200), os.urandom(1600 * 1200 * 3)).save(ruta)     # lo peor para comprimir
+        b = inv.foto_liviana(ruta)
+        self.assertLessEqual(len(b), 300_000)
+        self.assertLessEqual(len(inv._para_ficha(b)), 120_000)
+
     def test_otro_equipo_a_mano(self):
         r = inv.equipo_manual("Router", "mikrotik", "hEX S", " abc1 ")
         f = self.guardar(r, tipo="Router", codigo="RED-1")
@@ -457,14 +469,32 @@ class Enviar(Guardar):
         Pagina.con_reporte = False     # la página todavía no lo recibe: el equipo queda enviado y el reporte pendiente
         self.assertIn("Acción desconocida", inv.enviar_reportes("tp_prueba", self.emp, "USB", "T", "1")[0])
         self.assertEqual((self.emp.pendientes(), len(inv.reportes_pendientes(self.emp))), ([], 1))
+        self.assertEqual(inv.enviar_reportes("tp_prueba", self.emp, "USB", "T", "1", True), [])     # rechazado: no insiste solo
+        self.assertEqual(len(inv.reportes_pendientes(self.emp)), 1)
         self.emp.enlazar("OD-0013", "o13")
         inv.enviar("tp_prueba", self.emp, self.guardar(equipo(serie="B")), "USB")
         Pagina.con_reporte = True
         self.assertEqual(inv.enviar_reportes("tp_prueba", self.emp, "USB", "T", "1"), [])
-        self.assertEqual([(r["orden_id"], r["equipos"], len(r["archivos"])) for r in Pagina.reportes], [("o12", 1, 3), ("o13", 1, 3)])
+        self.assertEqual([(r["orden_id"], r["equipos"], len(r["archivos"])) for r in Pagina.reportes], [("o13", 1, 3), ("o12", 1, 3)])
+        self.assertEqual(Pagina.reportes[1]["fecha"], inv.del_destino(self.emp, {"orden_id": "o12"})[0]["fecha"])
         self.assertEqual(inv.reportes_pendientes(self.emp), [])
         self.assertRegex(Pagina.reportes[0]["memoria"], "^[0-9a-f]{12}$")
         self.assertTrue(Pagina.archivos[Pagina.reportes[0]["envio_id"] + "-0"].startswith(b"%PDF"))
+
+    def test_equipo_que_levanto_un_companero(self):
+        d = inv.buscar_en_pagina("tp_prueba", {"orden_id": "o12"}, equipo())
+        self.assertEqual(d["ficha"]["codigo"], "INV-7")
+        self.assertEqual(inv.buscar_en_pagina("tp_prueba", {"orden_id": "o12"}, equipo(serie="NUEVA")), {})
+        ev = {"discos": b"d", "temperaturas": b""}
+        self.assertEqual(inv.falta_subir(d["tiene"], ev, b"i"), ["foto de los discos", "informe de hardware"])
+        self.assertEqual(inv.falta_subir(["discos", "informe"], ev, b"i"), [])
+
+    def test_solo_se_mide_el_ssd(self):
+        d = EQUIPO["discos"][0]
+        self.assertTrue(inv.tiene_ssd(equipo()))
+        self.assertFalse(inv.tiene_ssd(equipo(discos=[{**d, "tipo": "HDD"}, {**d, "salud": "Malo"}])))
+        self.assertFalse(inv.tiene_ssd(inv.equipo_manual("Router", "X", "Y", "")))
+        self.assertEqual(inv.medir_ssd("no-existe.exe"), b"")
 
     def test_cuenta_de_todas_las_memorias(self):
         self.guardar(equipo())
@@ -474,8 +504,8 @@ class Enviar(Guardar):
         self.assertIn("Todas: 3 (", inv.texto_cuenta(self.emp))
         self.emp.enlazar_cliente("c1")     # otro destino: no se muestra la cuenta de la orden
         self.assertEqual(inv.cuenta_total(self.emp), {})
-        inv.consultar_cuenta("tp_prueba", self.emp)     # la página aún no dice cuántos tiene la empresa
-        self.assertEqual(inv.cuenta_total(self.emp), {})
+        inv.consultar_cuenta("tp_prueba", self.emp)
+        self.assertEqual(inv.cuenta_total(self.emp)["n"], 5)
 
     def test_corte_a_mitad_de_las_fotos(self):
         f = self.guardar(equipo(), fotos=[b"a", b"b"])

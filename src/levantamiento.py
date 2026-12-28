@@ -23,7 +23,7 @@ import inventario as inv
 import pagina
 import pagina_ui
 
-VERSION = "1.6"
+VERSION = "1.7"
 
 if "__compiled__" in globals():
     BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -206,6 +206,9 @@ class App:
         self.ev: dict[str, bytes] = {}          # evidencia automática del equipo que se ve: discos, temperaturas, pruebas
         self.guardado = True
         self.enviando = self.saliendo = False
+        self.pin_pedido = False
+        self.midiendo = self.guardar_luego = False     # prueba de lectura y escritura del SSD en curso
+        self.proceso = None
         self.q: queue.Queue = queue.Queue()
         self._armar()
         self.root.after(80, self._cola)
@@ -359,6 +362,9 @@ class App:
                 tk.Button(caja, text="Probar", command=lambda p=prueba: self._probar(p), relief="flat", bg="#e3e6ea",
                           font=("Segoe UI", 8), padx=4, pady=0).grid(row=fila, column=col + 2, padx=(4, 0))
             caja.columnconfigure(col + 1, weight=1)
+        self.btn_ssd = tk.Button(der, text="Medir lectura y escritura del SSD", command=self._medir_ssd, relief="flat", bg="#e3e6ea",
+                                 font=("Segoe UI", 9), padx=8, state="disabled")
+        self.btn_ssd.grid(row=len(inv.FICHA) + 2, column=0, columnspan=2, sticky="w", pady=(10, 0))
         self._cambio_empresa()
 
     # ---------------------------------------------------------------- equipo
@@ -383,6 +389,10 @@ class App:
         self.pc = pc
         self.btn_otro.configure(state="normal")
         self._mostrar(pc["eq"], pc["del_pc"])
+        if inv.tiene_ssd(pc["eq"]):
+            self.btn_ssd.configure(state="normal")
+            if "velocidad" not in self.ev:     # si ya la tiene no se repite: se puede volver a medir con el botón
+                self._medir_ssd()
         if not es_admin():
             self.estado(self.lbl_estado["text"] + " Sin permiso de administrador: discos, temperatura, cifrado y TPM pueden salir sin "
                                                   "dato.", "#b06000")
@@ -412,8 +422,11 @@ class App:
         self.btn_guardar.configure(state="normal")
         n = sum(1 for p in (eq.get("software") or {}).get("programas", []) if not p["componente"])
         self.btn_prog.configure(state="normal" if self._es_pc() else "disabled", text=f"Programas y licencias ({n})")
+        self.guardar_luego = False
+        self.guardado = True     # lo anterior ya se guardó o se descartó
         self._cargar_ficha()
         self.ent_codigo.focus_set()
+        self.root.after(200, self._consultar)
 
     def _ver_programas(self):
         sw = self.eq.get("software") or {}
@@ -460,6 +473,11 @@ class App:
             return
         emp = self._empresa()
         f = emp.buscar(self.eq) if emp else None
+        otra = "" if f else next((n for n in inv.empresas(RAIZ) if inv.Empresa(RAIZ, n).buscar(self.eq)), "")
+        if otra and not emp:     # ya se levantó con esta memoria: se abre en su empresa
+            self.var_empresa.set(otra)
+            self._cambio_empresa()
+            return
         base = f["ficha"] if f else {"sede": self.mio.get("sede", ""), "area": self.mio.get("area", ""),
                                      "tipo": self.eq["tipo"], "nombre_red": self.eq["nombre_red"], "estado_fisico": "Bueno",
                                      **self.del_pc}
@@ -474,11 +492,62 @@ class App:
         esta = f if f and (f.get("orden") or {}) == emp.orden else None
         self.ev = {**(emp.leer_evidencias(esta) if esta else {}), **{k: b for k, b in (self.pc["ev"] if pc else {}).items() if b}}
         self._poner_fotos(emp.leer_fotos(esta) if esta else [])
-        self.guardado = bool(f)
-        self.estado(f"Este equipo ya se levantó el {pagina.fecha_corta(f['fecha'])}: al guardar se actualiza su ficha." if f else
+        self.cargado = ({k: v.get() for k, v in self.vars.items()}, self._revision())
+        self.btn_guardar.configure(text="ACTUALIZAR EQUIPO" if f else "GUARDAR EQUIPO")
+        falta = self._falta(set(f.get("evidencias") or {}) | ({"informe"} if f.get("informe") else set())) if f else ""
+        self.guardado = bool(f) and not falta
+        self.estado(f"Este equipo ya se levantó el {pagina.fecha_corta(f['fecha'])}. " + (falta or "Al guardar se actualiza.") if f else
+                    f"Este equipo ya está en «{otra}» en esta memoria. Si es de ahí, elige esa empresa arriba." if otra else
                     "Listo: completa la ficha y pulsa GUARDAR EQUIPO." + (
                         f" Tomado del PC, revísalo: {', '.join(n.lower() for k, n in inv.FICHA if k in self.del_pc)}."
                         if self.del_pc else ""), AZUL if f else GRIS)
+
+    def _falta(self, tiene) -> str:
+        v = inv.falta_subir(tiene, self.ev, self.pc["informe"] if self._es_pc() else b"")
+        return f"Le falta: {', '.join(v)}. Pulsa ACTUALIZAR EQUIPO para subirlo." if v else ""
+
+    def _consultar(self):
+        """Si esta memoria no conoce el equipo, se le pregunta a la página: lo pudo levantar un compañero."""
+        emp = self._empresa()
+        destino = inv.destino_actual(emp) if emp else {}
+        if (not destino or emp.buscar(self.eq) or not (self.eq["serie"] or self.eq["huella"])
+                or not (self.cfg.get("pagina") or {}).get("clave") or not pagina_en_linea()):
+            return
+        if not self.clave_pagina:
+            if self.pin_pedido:
+                return
+            self.pin_pedido = True
+            self.clave_pagina = pagina_ui.pedir_pin(self)
+            if not self.clave_pagina:
+                return
+        clave, eq = self.clave_pagina, self.eq
+
+        def hilo():
+            try:
+                d = inv.buscar_en_pagina(clave, destino, eq)
+            except pagina.ErrorPagina:     # sin conexión, o la página todavía no tiene esta consulta: se sigue igual
+                return
+            if d:
+                self.ui_async(self._en_pagina, eq, destino, d)
+        threading.Thread(target=hilo, daemon=True).start()
+
+    def _en_pagina(self, eq, destino, d):
+        emp = self._empresa()
+        if eq is not self.eq or not emp or inv.destino_actual(emp) != destino:
+            return
+        listas = {"tipo": inv.TIPOS, "estado_fisico": inv.ESTADOS_FISICOS}
+        for variables, antes, nuevos in ((self.vars, self.cargado[0], d.get("ficha") or {}),
+                                         (self.rev, self.cargado[1], d.get("revision") or {})):
+            for k, v in variables.items():
+                x = str(nuevos.get(k) or "").strip()
+                permitido = listas.get(k) if variables is self.vars else inv.RESPUESTAS
+                if x and v.get() == antes[k] and (not permitido or x in permitido):     # no pisa lo que ya se escribió
+                    v.set(x)
+        self.btn_guardar.configure(text="ACTUALIZAR EQUIPO")
+        quien = f" por {d['tecnico']}" if d.get("tecnico") else ""
+        cuando = f" el {pagina.fecha_corta(d['fecha'])}" if d.get("fecha") else ""
+        self.estado(f"Este equipo ya está en la página: lo levantaron{cuando}{quien}. "
+                    + (self._falta(d.get("tiene") or []) or "Al guardar se actualiza."), AZUL)
 
     def _poner_fotos(self, fotos):
         self.fotos = fotos
@@ -607,6 +676,42 @@ class App:
                 self.ui_async(self._probado, cual, b)
         threading.Thread(target=hilo, daemon=True).start()
 
+    def _medir_ssd(self):
+        exe = os.path.join(PROPIAS, "discos.exe")
+        if self.midiendo or not os.path.isfile(exe):
+            return
+        self.midiendo = True
+        self.btn_ssd.configure(state="disabled", text="Midiendo lectura y escritura del SSD...")
+
+        def hilo():
+            b = b""
+            try:
+                b = inv.medir_ssd(exe, lambda p: setattr(self, "proceso", p))
+            finally:
+                self.ui_async(self._medido, b)
+        threading.Thread(target=hilo, daemon=True).start()
+
+    def _medido(self, b):
+        self.midiendo = False
+        self.btn_ssd.configure(state="normal", text="Medir otra vez el SSD" if b else "No se pudo medir el SSD: intentar otra vez")
+        if b:
+            self.pc["ev"]["velocidad"] = b
+            if self._es_pc():
+                antes = self.guardado
+                self.ev["velocidad"] = b
+                self.guardado = False
+                self._poner_fotos(self.fotos)
+                if antes:
+                    self.estado("Quedó la prueba de lectura y escritura. Pulsa ACTUALIZAR EQUIPO para subirla.", AZUL)
+        if self.guardar_luego:
+            self.guardar_luego = False
+            self._guardar()
+
+    def _cerrar(self):
+        if self.proceso and self.proceso.poll() is None:
+            self.proceso.kill()     # su archivo temporal se borra solo
+        self.root.destroy()
+
     def _probado(self, cual, b):
         self.pc["ev"][cual] = b
         if self._es_pc():
@@ -676,6 +781,8 @@ class App:
         self.cmb_empresa.configure(values=inv.empresas(RAIZ))
         self._cambio_empresa()
         self.estado(txt, COLOR["Bueno"])
+        if self.eq:
+            self._consultar()
 
     def _configurar(self):
         def listo():
@@ -690,6 +797,10 @@ class App:
             self.estado("Escribe o elige la empresa (arriba).", "#d93025")
             self.cmb_empresa.focus_set()
             return
+        if self.midiendo and self._es_pc():
+            self.guardar_luego = True
+            self.estado("Se guarda solo cuando termine la prueba del SSD (cerca de medio minuto por disco). No saques la memoria.", "#b06000")
+            return
         emp.fijar_orden(self.var_orden.get())
         self.var_orden.set(emp.orden.get("orden", ""))     # como la muestra la página: OD-0012
         try:
@@ -703,6 +814,7 @@ class App:
             self.estado(f"No se pudo guardar en la memoria: {e.strerror or e}", "#d93025")
             return
         self.guardado = True
+        self.btn_guardar.configure(text="ACTUALIZAR EQUIPO")
         self.mio.update(empresa=emp.nombre, sede=f["ficha"]["sede"], area=f["ficha"]["area"],
                         tecnico=self.var_tecnico.get().strip())
         self.guardar_config()
@@ -761,7 +873,7 @@ class App:
                             break
                 else:     # con conexión: el reporte general de la orden, con los equipos que ya van
                     self.ui_async(self.estado, "Subiendo el reporte general...")
-                    errores += inv.enviar_reportes(clave, emp, pc, tecnico, VERSION)
+                    errores += inv.enviar_reportes(clave, emp, pc, tecnico, VERSION, solo_nuevos)
                     inv.consultar_cuenta(clave, inv.Empresa(RAIZ, emp.nombre))     # lo que llevan todas las memorias
             except pagina.ErrorPagina as e:
                 errores.append(inv.error_texto(e))
@@ -800,7 +912,7 @@ class App:
             self.estado("Se cierra solo en unos segundos, cuando termine de leer el equipo. No saques la memoria.", "#b06000")
             self.root.after(300, self._salir_al_terminar)
         else:
-            self.root.destroy()
+            self._cerrar()
 
     def _salir(self):
         if self.detectando:     # si sacan la memoria ahora, el controlador de temperatura se quedaría en el equipo
@@ -821,7 +933,7 @@ class App:
                 "Para subirlos pulsa «Enviar pendientes», en este o en cualquier PC con internet.\n\n¿Cerrar de todos modos?",
                 parent=self.root):
             return
-        self.root.destroy()
+        self._cerrar()
 
 
 def con_corriente() -> bool:
