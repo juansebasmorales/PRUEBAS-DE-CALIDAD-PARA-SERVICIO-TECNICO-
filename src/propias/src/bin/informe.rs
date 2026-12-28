@@ -4,7 +4,7 @@
 //! El HTML lleva las mismas marcas que entiende pdf_simple.aida_pdf (<A NAME>, grupos en negrita, campo / valor).
 #![windows_subsystem = "windows"]
 
-use propias::util::{ancho, argumento, de_ancho, miles, Clave};
+use propias::util::{ancho, argumento, de_ancho, funcion, miles, Clave};
 use propias::{controlador, disco, sensores};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -197,8 +197,8 @@ fn baterias() -> Vec<Bateria> {
             if SetupDiEnumDeviceInterfaces(s, null(), &CLASE, i, &mut d) == 0 {
                 break;
             }
-            let mut b = [0u32; 300]; // SP_DEVICE_INTERFACE_DETAIL_DATA_W: cbSize = 8 en 64 bits y la ruta en +4
-            b[0] = 8;
+            let mut b = [0u32; 300]; // SP_DEVICE_INTERFACE_DETAIL_DATA_W: cbSize = 8 en 64 bits, 6 en 32, y la ruta en +4
+            b[0] = if cfg!(target_pointer_width = "32") { 6 } else { 8 };
             if SetupDiGetDeviceInterfaceDetailW(s, &d, b.as_mut_ptr() as *mut _, 1200, null_mut(), null_mut()) == 0 {
                 continue;
             }
@@ -325,8 +325,11 @@ fn main() {
         h.resumen("BIOS", format!("{} {} ({})", s.t(4), s.t(5), s.t(8)));
     }
     let modo = unsafe {
-        let mut t: FIRMWARE_TYPE = 0;
-        GetFirmwareType(&mut t);
+        let mut t = 0i32;
+        if let Some(f) = funcion("kernel32.dll", c"GetFirmwareType") { // desde Windows 8
+            let f: unsafe extern "system" fn(*mut i32) -> i32 = std::mem::transmute(f);
+            f(&mut t);
+        }
         t
     };
     h.dato("Modo de arranque", match modo { 1 => "Legacy (BIOS)", 2 => "UEFI", _ => "" });

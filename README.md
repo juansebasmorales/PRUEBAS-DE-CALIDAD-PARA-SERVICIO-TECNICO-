@@ -1,4 +1,4 @@
-# PRUEBAS v24.4 — recorrido de diagnóstico con evidencia automática
+# PRUEBAS v24.5 — recorrido de diagnóstico con evidencia automática
 
 `PRUEBAS.exe` guía al técnico por todas las pruebas de un equipo, **detecta sola** todo lo que se puede detectar
 y **toma una foto de la pantalla** como evidencia de cada prueba. Al terminar deja el checklist en HTML con las
@@ -46,6 +46,20 @@ Las pruebas usan programas hechos en Rust (`src\propias`). Los de otras marcas s
   `temperaturas.exe` lo instala en silencio y lo quita al cerrarse. Si el equipo se apaga a la mitad, se quita la
   próxima vez que se abra PRUEBAS. Si el equipo ya lo tenía, no se toca.
 - `PawnIO_setup.exe` (2.2.0, https://github.com/namazso/PawnIO.Setup) va en `ProgramData\PROPIAS\controlador`.
+
+## Windows 7 (32 o 64 bits)
+
+`PRUEBAS Windows 7.exe` y `LEVANTAMIENTO Windows 7.exe` son los mismos programas para equipos viejos (Windows 7 SP1, 8 y 10, también de
+32 bits). Usan la misma carpeta, `config.json`, `Informes` y `Levantamientos`; sus programas propios están en `ProgramData\PROPIAS32`.
+En Windows 10 y 11 de 64 bits se usan los normales.
+
+- **Temperatura del procesador**: PawnIO es solo de 64 bits. PRUEBAS abre HWMonitor; LEVANTAMIENTO la deja sin dato (sí mide discos y video
+  cuando el equipo lo permite).
+- **Memoria RAM**: un programa de 32 bits prueba cerca de 1 GB a la vez. La prueba de video necesita una tarjeta con DirectX 11.
+- **Cámara**: Windows 7 no trae programa de cámara; se abre el del fabricante.
+- La memoria se actualiza desde un PC con Windows 10 u 11: `ACTUALIZAR.bat` no corre en Windows 7.
+- Si al abrir dice que falta `api-ms-win-crt-runtime-l1-1-0.dll`, al Windows le falta la actualización KB2999226 de Microsoft.
+- Código: `src\antiguo.py` tiene con WMI las órdenes de PowerShell que el Windows 7 no trae.
 
 ## Cómo funciona
 
@@ -178,6 +192,7 @@ hay varias memorias, pregunta cuál. También se puede arrastrar una carpeta enc
 ```
 py -m pip install nuitka pillow zstandard
 py construir_exe.py            (compila también los programas propios: necesita Rust; solo esos: --propias)
+py construir_exe.py --win7     (los de Windows 7: ver los requisitos al comienzo de construir_exe.py)
 py publicar.py
 ```
 

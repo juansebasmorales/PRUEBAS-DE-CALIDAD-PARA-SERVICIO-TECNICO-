@@ -1,11 +1,14 @@
 """
 Compila PRUEBAS.exe y LEVANTAMIENTO.exe (un solo archivo cada uno) con Nuitka.
 
-    py construir_exe.py
+    py construir_exe.py             los de Windows 10 y 11 (64 bits)
+    py construir_exe.py --win7      los de Windows 7 (32 bits), con el nombre «... Windows 7.exe» y ProgramData\\PROPIAS32
 
 Necesita (una vez):  py -m pip install nuitka pillow zstandard   y Rust (https://rustup.rs, versión gnu)
 Primero compila los programas propios de src\\propias y los deja en ProgramData\\PROPIAS (solo eso: --propias).
 Solo uno de los dos: --pruebas o --levantamiento.
+Los de Windows 7 necesitan las últimas versiones que lo admiten: Python 3.8 de 32 bits en PY_WIN7 (con nuitka, pillow 10.4.0 y
+zstandard) y  rustup toolchain install 1.77.2-i686-pc-windows-gnu --profile minimal --force-non-host
 Resultado: los .exe en esta carpeta, junto a ProgramData\\ (las herramientas) e Informes\\.
 """
 
@@ -22,6 +25,9 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(APP_DIR, "src")
 ICONO = os.path.join(SRC, "pruebas.ico")
 BUILD = os.path.join(APP_DIR, "build")
+WIN7 = "--win7" in sys.argv
+PY_WIN7 = r"D:\Herramientas\Python38-32\python.exe"
+RUST_WIN7 = "+1.77.2-i686-pc-windows-gnu"
 
 
 # nombre del .exe -> (código, descripción, pide administrador siempre). LEVANTAMIENTO lo pide él mismo: en el equipo de una
@@ -52,12 +58,12 @@ def propias() -> bool:
     if not os.path.isfile(cargo):
         print("FALLA: falta Rust (https://rustup.rs) para compilar los programas propios.")
         return False
-    salida = os.path.join(BUILD, "propias")
-    if subprocess.run([cargo, "build", "--release", "--locked"], cwd=os.path.join(SRC, "propias"),
+    salida = os.path.join(BUILD, "propias32" if WIN7 else "propias")
+    if subprocess.run([cargo, *([RUST_WIN7] if WIN7 else []), "build", "--release", "--locked"], cwd=os.path.join(SRC, "propias"),
                       env={**os.environ, "CARGO_TARGET_DIR": salida}).returncode != 0:
         print("FALLA: no se pudieron compilar los programas propios.")
         return False
-    destino = os.path.join(APP_DIR, "ProgramData", "PROPIAS")
+    destino = os.path.join(APP_DIR, "ProgramData", "PROPIAS32" if WIN7 else "PROPIAS")
     os.makedirs(destino, exist_ok=True)
     for n in sorted(os.listdir(os.path.join(SRC, "propias", "src", "bin"))):
         exe = n[:-3] + ".exe"
@@ -80,17 +86,20 @@ def compilar(nombre: str) -> bool:
     codigo, descripcion, admin = PROGRAMAS[nombre]
     ver = version(codigo)
     v4 = ".".join((ver.split(".") + ["0", "0", "0"])[:4])
-    cmd = [sys.executable, "-m", "nuitka", "--onefile", "--assume-yes-for-downloads",
+    if WIN7:
+        nombre += " Windows 7"
+    cmd = [PY_WIN7 if WIN7 else sys.executable, "-m", "nuitka", "--onefile", "--assume-yes-for-downloads",
            "--enable-plugin=tk-inter", "--windows-console-mode=disable", *(["--windows-uac-admin"] if admin else []),
            "--windows-icon-from-ico=" + ICONO,
            # se descomprime una sola vez por equipo (las siguientes aperturas son inmediatas). La fecha y hora de
            # compilación van en la carpeta: si no, un equipo que ya abrió otra compilación de la misma versión
            # seguiría usando los archivos viejos
            # (LEVANTAMIENTO usa la carpeta temporal, que se borra al cerrar: no deja nada en los equipos de la empresa)
-           *([] if nombre == "LEVANTAMIENTO" else ["--onefile-tempdir-spec={CACHE_DIR}/" + nombre + "/" + ver + "-"
+           *([] if nombre.startswith("LEVANTAMIENTO") else ["--onefile-tempdir-spec={CACHE_DIR}/" + nombre.replace(" ", "_") + "/" + ver + "-"
                                                    + time.strftime("%Y%m%d%H%M%S")]),
            "--include-module=PIL.ImageGrab", "--include-module=PIL.JpegImagePlugin", "--include-module=PIL.PngImagePlugin", "--include-module=PIL.BmpImagePlugin",
            "--nofollow-import-to=numpy", "--nofollow-import-to=PIL.ImageQt", "--nofollow-import-to=PIL.ImageTk",
+           *(["--include-data-files=" + os.path.join(SRC, "certificados.pem") + "=certificados.pem"] if WIN7 else []),
            "--company-name=Servicio tecnico", "--product-name=" + nombre, "--file-version=" + v4,
            "--product-version=" + v4, "--file-description=" + descripcion,
            "--output-dir=" + BUILD, "--output-filename=" + nombre + ".exe", "--remove-output",

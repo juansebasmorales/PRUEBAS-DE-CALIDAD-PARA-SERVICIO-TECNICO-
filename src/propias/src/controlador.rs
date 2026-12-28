@@ -3,7 +3,10 @@
 //! si ya estaba (lo usa otro programa), no se toca. Aquí solo se LEE: ninguna función escribe registros.
 
 use crate::util::{ancho, es_admin, Clave};
-use std::arch::x86_64::__cpuid;
+#[cfg(target_arch = "x86")]
+use std::arch::x86::{__cpuid, __cpuid_count};
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{__cpuid, __cpuid_count};
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -83,6 +86,9 @@ fn correr_instalador(orden: &str) -> bool {
 
 /// Deja el controlador listo. Err: por qué no se pudo (para mostrarlo en la ventana).
 pub fn preparar() -> Result<(), String> {
+    if cfg!(target_pointer_width = "32") {
+        return Err("en la versión de 32 bits se ve con HWMonitor".into()); // PawnIO es solo de 64 bits
+    }
     if !es_admin() {
         return Err("abre el programa como administrador".into());
     }
@@ -186,7 +192,7 @@ fn en_hilo<T>(i: usize, f: impl FnOnce() -> T) -> T {
 
 /// Un hilo por cada núcleo físico: dos hilos del mismo núcleo comparten el identificador salvo los bits de abajo.
 fn hilos_por_nucleo() -> Vec<usize> {
-    let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(64);
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(usize::BITS as usize);
     let (mut vistos, mut v) = (Vec::new(), Vec::new());
     for i in 0..n {
         let id = en_hilo(i, || {
@@ -194,7 +200,7 @@ fn hilos_por_nucleo() -> Vec<usize> {
                 return (i as u32, 0);
             }
             #[allow(unused_unsafe)]
-            let r = unsafe { std::arch::x86_64::__cpuid_count(0xB, 0) };
+            let r = unsafe { __cpuid_count(0xB, 0) };
             (r.edx >> (r.eax & 31), 1)
         });
         if !vistos.contains(&id) {

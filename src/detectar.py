@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
 import socket
 import subprocess
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
+import antiguo
+
 SIN_VENTANA = 0x08000000  # CREATE_NO_WINDOW
+ANTIGUO = sys.getwindowsversion().platform_version[0] < 10   # Windows 7 u 8
+DE_32 = ctypes.sizeof(ctypes.c_void_p) == 4                  # la compilación para Windows 7
+CARPETA_PROPIAS = "PROPIAS32" if DE_32 else "PROPIAS"
 
 _PS_HARDWARE = r"""
 $ErrorActionPreference='SilentlyContinue'
@@ -77,7 +84,7 @@ $ok=$p | ? { $_.LicenseStatus -eq 1 } | select -First 1
 if($ok){$r.activado=$true; $r.estado=1; $r.canal="$($ok.ProductKeyChannel)"; $r.nombre="$($ok.Name)"}
 elseif($p.Count){$r.estado=[int]$p[0].LicenseStatus; $r.canal="$($p[0].ProductKeyChannel)"}
 # Microsoft 365 por suscripcion: la licencia va en la cuenta (vNext), no en el registro clasico
-$v=@(Get-ChildItem "$env:LOCALAPPDATA\Microsoft\Office\Licenses" -Recurse -File)
+$v=@(Get-ChildItem "$env:LOCALAPPDATA\Microsoft\Office\Licenses" -Recurse | ? { -not $_.PSIsContainer })
 if($v.Count -gt 0){$r.cuenta=$true}
 $r | ConvertTo-Json -Depth 3 -Compress
 """
@@ -92,9 +99,17 @@ ESTADO_LICENCIA = {0: "Sin licencia", 1: "Activado", 2: "Periodo de gracia", 3: 
 
 
 def powershell(script: str, timeout: int = 90) -> str:
+    exe = "powershell.exe"
+    if DE_32:   # en un Windows de 64 bits, el de 64: el de 32 no ve los programas de 64
+        exe = next((r for r in (os.path.expandvars(r"%WINDIR%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"),)
+                    if os.path.isfile(r)), exe)
+    if ANTIGUO:
+        script = antiguo.adaptar(script)
     try:
-        r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                            "-Command", script], capture_output=True, timeout=timeout, creationflags=SIN_VENTANA)
+        # sin entrada: el PowerShell 2.0 se queda esperando si la hereda
+        r = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                           creationflags=SIN_VENTANA)
         return r.stdout.decode("utf-8", errors="replace").strip()
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -113,6 +128,7 @@ def hardware() -> dict:
         d = {}
     for k in ("gpu", "discos", "ethernet", "wifi", "bluetooth", "dispositivos_error", "dvd", "camara"):
         d[k] = _lista(d.get(k))
+    d["discos"] = [x for x in d["discos"] if x.get("modelo")]
     return d
 
 
@@ -159,7 +175,6 @@ def ethernet_conectado() -> tuple[bool, str]:
 def _netsh(*args: str, timeout: int = 15) -> str:
     """Salida de netsh en la página de códigos de consola (cp850 en Windows en español)."""
     try:
-        import ctypes
         cp = f"cp{ctypes.windll.kernel32.GetOEMCP()}"
     except Exception:
         cp = "cp850"
@@ -390,6 +405,11 @@ def crystaldiskinfo(exe: str, timeout: int = 60) -> list[dict]:
 
 def reporte_bateria(html_path: str, xml_path: str) -> dict:
     """Genera el informe de batería (HTML para el cliente, XML para leer la salud)."""
+    if ANTIGUO:
+        bats = antiguo.baterias(powershell)
+        if bats:
+            antiguo.informe_bateria(bats, html_path)
+        return {"baterias": bats}
     for args in (["/output", html_path], ["/output", xml_path, "/xml"]):
         try:
             subprocess.run(["powercfg", "/batteryreport", *args], capture_output=True, timeout=60,
