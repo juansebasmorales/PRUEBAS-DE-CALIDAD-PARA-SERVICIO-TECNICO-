@@ -26,6 +26,7 @@ CLIENTE = {"o12": "c1", "o13": "c1"}
 class Pagina(BaseHTTPRequestHandler):
     """Cumple el contrato propuesto: listar y buscar (los de siempre), poliza_equipo, PUT del archivo y poliza_confirmar."""
     equipos, envios, archivos, cortar, rechazados = {}, {}, {}, False, []
+    con_reporte, reportes = True, []
 
     def log_message(self, *a):
         pass
@@ -67,6 +68,11 @@ class Pagina(BaseHTTPRequestHandler):
             url = f"http://127.0.0.1:{self.server.server_port}/{d['envio_id']}"
             faltan = {str(i): f"{url}-{i}" for i in range(len(d["archivos"])) if f"{d['envio_id']}-{i}" not in Pagina.archivos}
             return self._json(200, {"ok": True, "equipo_id": "e" + k[1], "resultado": r, "subir": faltan})
+        if d["accion"] == "poliza_reporte" and Pagina.con_reporte:
+            Pagina.reportes.append(d)
+            Pagina.envios[d["envio_id"]] = [a["tam"] for a in d["archivos"]]
+            url = f"http://127.0.0.1:{self.server.server_port}/{d['envio_id']}"
+            return self._json(200, {"ok": True, "subir": {str(i): f"{url}-{i}" for i in range(len(d["archivos"]))}})
         if d["accion"] == "poliza_confirmar":
             falta = [i for i, tam in enumerate(Pagina.envios[d["envio_id"]])
                      if len(Pagina.archivos.get(f"{d['envio_id']}-{i}", b"")) != tam]
@@ -272,6 +278,35 @@ class Guardar(unittest.TestCase):
         self.guardar(equipo())
         self.assertTrue(os.path.exists(self.emp.ruta_foto(f2, f2["fotos"][0])))
 
+    def test_otro_equipo_a_mano(self):
+        r = inv.equipo_manual("Router", "mikrotik", "hEX S", " abc1 ")
+        f = self.guardar(r, tipo="Router", codigo="RED-1")
+        self.assertEqual((f["clave"], f["calificacion"], f["hallazgos"]), ("ABC1", "Bueno", []))
+        sin = inv.equipo_manual("Switch", "TP-LINK", "SG108", "")
+        with self.assertRaises(ValueError):
+            self.guardar(sin)
+        self.guardar(sin, tipo="Switch", codigo="RED-2")
+        self.guardar(sin, tipo="Switch", codigo="red-2", area="Bodega")     # el mismo: se actualiza
+        with self.assertRaises(ValueError):
+            self.guardar(inv.equipo_manual("UPS", "APC", "750", ""), codigo="RED-2")
+        self.assertEqual(len(self.emp.fichas()), 2)
+        self.emp.reportes()
+        self.assertEqual(set(r), set(EQUIPO) | {"manual", "temperaturas", "software"})
+
+    def test_fotos_dentro_de_la_ficha(self):
+        from PIL import Image
+        rutas = []
+        for n, alto in enumerate((300, 500)):
+            rutas.append(os.path.join(self.tmp.name, f"{n}.bmp"))
+            Image.new("RGB", (900, alto), "red").save(rutas[-1])
+        b = inv.captura(rutas + ["no-existe.bmp"])
+        with Image.open(io.BytesIO(b)) as img:
+            self.assertEqual(img.size, (900, 800))
+        self.assertEqual(inv.captura([]), b"")
+        f = self.emp.guardar(equipo(), {}, {}, "", "1", fotos=[b"no es una foto"], evidencias={"discos": b})
+        with open(os.path.join(self.emp.carpeta, "fichas", f["clave"] + ".pdf"), "rb") as fh:
+            self.assertEqual(fh.read().count(b"/Subtype /Image"), 1)
+
     def test_reportes(self):
         for n in range(30):
             self.guardar(equipo(serie=f"S{n:03}", windows={"compilacion": 19045}), observaciones="=1+1")
@@ -295,6 +330,7 @@ class Enviar(Guardar):
     def setUp(self):
         super().setUp()
         Pagina.equipos, Pagina.envios, Pagina.archivos, Pagina.cortar, Pagina.rechazados = {}, {}, {}, False, []
+        Pagina.con_reporte, Pagina.reportes = True, []
         self.emp.enlazar("OD-0012", "o12")
 
     def test_envia_actualiza_y_no_repite(self):
@@ -403,6 +439,43 @@ class Enviar(Guardar):
         a = Pagina.equipos["c1", "PFDEMO01"]["archivos"]
         self.assertEqual((len(a), a[0]["tipo"], a[1]["nombre"], a[9]["tipo"]), (10, "application/pdf", "foto-1-PFDEMO01.jpg", "image/jpeg"))
         self.assertEqual(Pagina.archivos[f["envio"]["id"] + "-9"], b"foto8")
+
+    def test_sube_evidencia_e_informe(self):
+        f = self.emp.guardar(equipo(), {}, {}, "T", "1", fotos=[b"f%d" % n for n in range(9)],
+                             evidencias={"temperaturas": b"t", "discos": b"d", "teclado": b"k", "sonido": b""}, informe=b"%PDF")
+        inv.enviar("tp_prueba", self.emp, f, "USB")
+        n = [a["nombre"].split("-PF")[0] for a in Pagina.equipos["c1", "PFDEMO01"]["archivos"]]
+        self.assertEqual(n, ["ficha", "informe", "discos", "temperaturas", "teclado"] + [f"foto-{i}" for i in range(1, 6)])
+        self.assertEqual(Pagina.archivos[f["envio"]["id"] + "-1"], b"%PDF")
+        self.assertEqual(len(self.emp.imagenes(f)), 12)     # en la ficha van todas
+        f2 = self.emp.guardar(equipo(), {}, {}, "T", "1", evidencias={"discos": b"d"})
+        self.assertFalse(os.path.exists(self.emp.ruta_foto(f, f["evidencias"]["teclado"])))
+        self.assertTrue(os.path.exists(self.emp.ruta_foto(f2, f2["evidencias"]["discos"])))
+
+    def test_reporte_general_de_la_orden(self):
+        inv.enviar("tp_prueba", self.emp, self.guardar(equipo()), "USB")
+        Pagina.con_reporte = False     # la página todavía no lo recibe: el equipo queda enviado y el reporte pendiente
+        self.assertIn("Acción desconocida", inv.enviar_reportes("tp_prueba", self.emp, "USB", "T", "1")[0])
+        self.assertEqual((self.emp.pendientes(), len(inv.reportes_pendientes(self.emp))), ([], 1))
+        self.emp.enlazar("OD-0013", "o13")
+        inv.enviar("tp_prueba", self.emp, self.guardar(equipo(serie="B")), "USB")
+        Pagina.con_reporte = True
+        self.assertEqual(inv.enviar_reportes("tp_prueba", self.emp, "USB", "T", "1"), [])
+        self.assertEqual([(r["orden_id"], r["equipos"], len(r["archivos"])) for r in Pagina.reportes], [("o12", 1, 3), ("o13", 1, 3)])
+        self.assertEqual(inv.reportes_pendientes(self.emp), [])
+        self.assertRegex(Pagina.reportes[0]["memoria"], "^[0-9a-f]{12}$")
+        self.assertTrue(Pagina.archivos[Pagina.reportes[0]["envio_id"] + "-0"].startswith(b"%PDF"))
+
+    def test_cuenta_de_todas_las_memorias(self):
+        self.guardar(equipo())
+        self.assertEqual(inv.texto_cuenta(self.emp), "Esta memoria: 1 (1 sin enviar)")
+        inv.consultar_cuenta("tp_prueba", self.emp)
+        self.assertEqual(inv.cuenta_total(self.emp)["n"], 3)
+        self.assertIn("Todas: 3 (", inv.texto_cuenta(self.emp))
+        self.emp.enlazar_cliente("c1")     # otro destino: no se muestra la cuenta de la orden
+        self.assertEqual(inv.cuenta_total(self.emp), {})
+        inv.consultar_cuenta("tp_prueba", self.emp)     # la página aún no dice cuántos tiene la empresa
+        self.assertEqual(inv.cuenta_total(self.emp), {})
 
     def test_corte_a_mitad_de_las_fotos(self):
         f = self.guardar(equipo(), fotos=[b"a", b"b"])

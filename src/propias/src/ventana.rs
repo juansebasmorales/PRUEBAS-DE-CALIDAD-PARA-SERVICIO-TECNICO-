@@ -1,7 +1,7 @@
 //! Ventana sencilla dibujada con GDI: funciona en cualquier Windows 10/11, también sin el controlador de video.
 //! Las medidas son "lógicas" (a 96 ppp) y se escalan solas a la pantalla.
 
-use crate::util::ancho;
+use crate::util::{ancho, argumento};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -73,6 +73,7 @@ struct Estado {
     fuentes: HashMap<(i32, bool), HFONT>,
     botones: Vec<(u32, RECT)>,
     completa: bool,
+    tam: (i32, i32),
 }
 
 thread_local! {
@@ -314,6 +315,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             0
         }
         WM_DESTROY => {
+            // --foto archivo.bmp: como quedó la prueba al cerrarla (en pantalla completa no hay nada que mostrar)
+            if let Some(ruta) = argumento("--foto") {
+                con(|s| if !s.completa { foto(s.prog.as_mut(), s.tam.0, s.tam.1, &ruta) });
+            }
             con(|s| s.prog.cerrando());
             // se suelta aqui (sonido, hilos) y no al terminar el proceso, cuando Windows ya no lo permite
             let fin = ESTADO.with(|e| e.try_borrow_mut().ok().and_then(|mut g| g.take()));
@@ -322,6 +327,44 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             0
         }
         _ => DefWindowProcW(h, m, w, l),
+    }
+}
+
+/// Dibuja el programa en un archivo BMP, sin ventana y sin tocar la pantalla: en la foto no sale nada más del equipo.
+pub fn foto(prog: &mut dyn Programa, w: i32, h: i32, ruta: &str) {
+    const E: f32 = 1.5; // más grande que en pantalla, para que se lea al ampliarla
+    let (an, al) = ((w as f32 * E) as i32, (h as f32 * E) as i32);
+    let (mut fuentes, mut botones) = (HashMap::new(), Vec::new());
+    unsafe {
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: an, biHeight: al, biPlanes: 1, biBitCount: 24,
+            biCompression: BI_RGB, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0,
+        };
+        let mut puntos: *mut c_void = null_mut();
+        let dc = CreateCompatibleDC(null_mut());
+        let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut puntos, null_mut(), 0);
+        if !bmp.is_null() && !puntos.is_null() {
+            let viejo = SelectObject(dc, bmp);
+            let mut li = Lienzo { dc, w, h, e: E, fuentes: &mut fuentes, botones: &mut botones };
+            li.rect(0, 0, w + 1, h + 1, FONDO);
+            prog.pintar(&mut li);
+            GdiFlush();
+            let n = ((an * 3 + 3) / 4 * 4 * al) as usize;
+            let mut b = Vec::with_capacity(n + 54);
+            b.extend(b"BM");
+            for v in [n as u32 + 54, 0, 54, 40, an as u32, al as u32, 1 | 24 << 16, 0, n as u32, 0, 0, 0, 0] {
+                b.extend(v.to_le_bytes());
+            }
+            b.extend(std::slice::from_raw_parts(puntos as *const u8, n));
+            let _ = std::fs::write(ruta, b);
+            SelectObject(dc, viejo);
+            DeleteObject(bmp);
+        }
+        DeleteDC(dc);
+        for f in fuentes.values() {
+            DeleteObject(*f);
+        }
     }
 }
 
@@ -376,7 +419,8 @@ pub fn correr(op: Opciones, prog: Box<dyn Programa>) {
             (WS_OVERLAPPEDWINDOW, t.left + (t.right - t.left - w) / 2, t.top + (t.bottom - t.top - h) / 4, w, h)
         };
         ESTADO.with(|s| {
-            *s.borrow_mut() = Some(Estado { prog, fuentes: HashMap::new(), botones: Vec::new(), completa: op.completa })
+            *s.borrow_mut() = Some(Estado { prog, fuentes: HashMap::new(), botones: Vec::new(), completa: op.completa,
+                                            tam: (op.ancho, op.alto) })
         });
         let hwnd = CreateWindowExW(0, clase.as_ptr(), ancho(&op.titulo).as_ptr(), estilo | WS_CLIPCHILDREN, x, y, w, h,
                                    null_mut(), null_mut(), inst, null::<c_void>());

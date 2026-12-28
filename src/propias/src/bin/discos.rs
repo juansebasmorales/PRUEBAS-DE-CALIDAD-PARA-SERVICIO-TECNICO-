@@ -1,5 +1,6 @@
 //! Discos: estado (SMART / NVMe), velocidad de lectura y escritura, y superficie, todo en una ventana.
 //!   --json archivo     sin ventana: deja el estado de los discos para PRUEBAS
+//!   --fotos carpeta    con --json: deja además una foto del estado de cada disco interno (disco-1.bmp...)
 //!   --prueba archivo   mide solo todos los SSD internos y al final deja el resultado (la ventana queda abierta)
 //!   --disco N          muestra el disco interno N (1, 2...)
 #![windows_subsystem = "windows"]
@@ -390,8 +391,19 @@ fn main() {
         return;
     }
     if let Some(ruta) = argumento("--json") {
-        let v: Vec<String> = listar().iter().map(|d| d.json()).collect();
+        let discos = listar();
+        let v: Vec<String> = discos.iter().map(|d| d.json()).collect();
         let _ = std::fs::write(ruta, format!("{{\"admin\":{},\"discos\":[{}]}}", es_admin(), v.join(",")));
+        if let Some(c) = argumento("--fotos") {
+            let discos: Vec<Disco> = discos.into_iter().filter(|d| d.bus != "USB" && d.bus != "Otro").collect();
+            let mut a = App { pruebas: vec![], sel: 0, desde: 0, rx: None, cola: vec![], pestana: Pestana::Estado,
+                              resultado: None, discos };
+            for i in 0..a.discos.len() {
+                a.sel = i;
+                let alto = 350 + 22 * a.discos[i].atributos.len().clamp(1, 40) as i32;
+                foto(&mut a, 900, alto, &format!("{c}\\disco-{}.bmp", i + 1));
+            }
+        }
         return;
     }
     let resultado = argumento("--prueba");

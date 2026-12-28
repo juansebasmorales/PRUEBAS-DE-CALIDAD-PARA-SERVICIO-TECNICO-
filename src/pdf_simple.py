@@ -28,6 +28,7 @@ class Documento:
         self.y = ALTO - MARGEN
         self.marcas: list[tuple[str, int, float]] = []          # marcadores del PDF: (título, hoja, y)
         self.enlaces: list[tuple[int, tuple, tuple]] = []       # (hoja, rectángulo, (hoja destino, y))
+        self.imagenes: list[tuple[bytes, int, int]] = []        # (JPEG, ancho, alto)
 
     def nueva_pagina(self):
         self.paginas.append([])
@@ -110,6 +111,26 @@ class Documento:
             self.paginas[-1].append(b"BT %s %.1f Tf %.2f %.2f %.2f rg %d %.1f Td (%s) Tj ET" % (
                 fuente, tam, r, g, b, MARGEN + sangria, self.y, _esc(ln)))
 
+    def imagen(self, jpeg: bytes, titulo: str = "", alto_maximo: float = 330):
+        """Una foto JPEG en color, a lo ancho de la hoja. Error si el archivo no es una imagen."""
+        import io
+
+        from PIL import Image
+        with Image.open(io.BytesIO(jpeg)) as img:
+            if img.format != "JPEG" or img.mode != "RGB":
+                raise ValueError("La imagen no es un JPEG en color")
+            w, h = img.size
+        k = min((ANCHO - 2 * MARGEN) / w, alto_maximo / h)
+        if self.y - h * k - 30 < MARGEN:     # el título y la foto, juntos
+            self.nueva_pagina()
+        if titulo:
+            self.escribir(titulo, 9, True)
+            self.espacio(4)
+        self.y -= h * k
+        self.imagenes.append((jpeg, w, h))
+        self.paginas[-1].append(b"q %.2f 0 0 %.2f %d %.1f cm /Im%d Do Q" % (w * k, h * k, MARGEN, self.y, len(self.imagenes)))
+        self.espacio(12)
+
     def espacio(self, puntos: float = 6):
         self.y -= puntos
 
@@ -124,6 +145,10 @@ class Documento:
         raiz_paginas = nuevo(b"")
         f1 = nuevo(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>")
         f2 = nuevo(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold /Encoding /WinAnsiEncoding >>")
+        fotos = b"".join(b"/Im%d %d 0 R " % (k, nuevo(
+            b"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+            b"/Filter /DCTDecode /Length %d >>\nstream\n%s\nendstream" % (w, h, len(b), b)))
+            for k, (b, w, h) in enumerate(self.imagenes, 1))
         total = len(self.paginas)
         hojas = [nuevo(b"") for _ in range(total)]   # los números de las hojas hacen falta para enlaces y marcadores
         for n, ops in enumerate(self.paginas, 1):
@@ -136,8 +161,8 @@ class Documento:
                      for p, r, d in self.enlaces if p == n - 1]
             extra = b" /Annots [%s]" % b" ".join(b"%d 0 R" % a for a in anots) if anots else b""
             objetos[hojas[n - 1] - 1] = (b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %d %d] /Contents %d 0 R "
-                                         b"/Resources << /Font << /F1 %d 0 R /F2 %d 0 R >> >>%s >>"
-                                         % (raiz_paginas, ANCHO, ALTO, cont, f1, f2, extra))
+                                         b"/Resources << /Font << /F1 %d 0 R /F2 %d 0 R >> /XObject << %s >> >>%s >>"
+                                         % (raiz_paginas, ANCHO, ALTO, cont, f1, f2, fotos, extra))
         esquema = b""
         if self.marcas:
             raiz_marcas = nuevo(b"")

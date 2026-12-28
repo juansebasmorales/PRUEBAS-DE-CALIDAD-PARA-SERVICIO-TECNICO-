@@ -292,14 +292,15 @@ def crear_perfil_wifi(xml_path: str, ssid: str, clave: str, seguridad: str = "WP
         fh.write(contenido)
 
 
-def temperaturas(exe: str, timeout: int = 90) -> dict:
+def temperaturas(exe: str, timeout: int = 90, foto: str = "") -> dict:
     """
     {cpu, gpu, uso, frenado, nota} en °C, con el uso del procesador en ese momento, con el programa propio (temperaturas.exe --json). La del procesador pide
-    administrador: se pone un controlador y el mismo programa lo quita al terminar.
+    administrador: se pone un controlador y el mismo programa lo quita al terminar. 'foto': archivo .bmp con las lecturas.
     """
     ruta = os.path.join(tempfile.gettempdir(), f"pruebas_temp_{os.getpid()}.json")
     try:
-        subprocess.run([exe, "--json", ruta, "--sin-admin"], timeout=timeout, creationflags=SIN_VENTANA)
+        subprocess.run([exe, "--json", ruta, "--sin-admin"] + (["--foto", foto] if foto else []), timeout=timeout,
+                       creationflags=SIN_VENTANA)
         with open(ruta, encoding="utf-8") as fh:
             d = json.load(fh)
     except subprocess.TimeoutExpired:
@@ -327,12 +328,13 @@ def resumen_temperaturas(d: dict) -> dict:
             "nota": "; ".join(d.get("notas") or [])}
 
 
-def discos_propios(exe: str, timeout: int = 60) -> list[dict]:
-    """Estado de los discos con el programa propio (discos.exe --json). [] si no se pudo."""
+def discos_propios(exe: str, timeout: int = 60, fotos: str = "") -> list[dict]:
+    """Estado de los discos con el programa propio (discos.exe --json). [] si no se pudo. 'fotos': carpeta para disco-N.bmp."""
     ruta = os.path.join(tempfile.gettempdir(), f"pruebas_discos_{os.getpid()}.json")
     try:
         # --sin-admin: que responda con lo que pueda leer en vez de abrir el aviso de administrador
-        subprocess.run([exe, "--json", ruta, "--sin-admin"], timeout=timeout, creationflags=0x08000000)
+        subprocess.run([exe, "--json", ruta, "--sin-admin"] + (["--fotos", fotos] if fotos else []), timeout=timeout,
+                       creationflags=0x08000000)
         with open(ruta, encoding="utf-8") as fh:
             datos = json.load(fh)["discos"]
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):

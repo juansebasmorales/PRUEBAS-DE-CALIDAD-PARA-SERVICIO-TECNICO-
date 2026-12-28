@@ -2,6 +2,7 @@
 //! sensores de la placa. Guarda mínimo y máximo desde que se abre.
 //!   --resultado archivo   deja ahí las lecturas (se actualiza cada 2 segundos)
 //!   --json archivo        sin ventana: mide unos segundos, quita el controlador, deja las lecturas y termina
+//!   --foto archivo.bmp    con --json: deja además la foto de las lecturas
 //!   --limpiar             quita el controlador si quedó puesto por PRUEBAS y termina
 #![windows_subsystem = "windows"]
 
@@ -297,8 +298,12 @@ fn main() {
             std::thread::sleep(Duration::from_secs(6));
             p.store(true, Relaxed);
         });
-        medir(datos.clone(), parar, None, inicio);
+        medir(datos.clone(), parar.clone(), None, inicio);
         let _ = std::fs::write(ruta, datos.lock().unwrap().json(inicio.elapsed().as_secs()));
+        if let Some(f) = argumento("--foto") {
+            let alto = 440 + 21 * datos.lock().unwrap().filas.len() as i32;
+            foto(&mut App { datos, parar, hilo: None, inicio, desde: 0, cuenta: 0 }, 860, alto, &f);
+        }
         return;
     }
     let (d, p) = (datos.clone(), parar.clone());

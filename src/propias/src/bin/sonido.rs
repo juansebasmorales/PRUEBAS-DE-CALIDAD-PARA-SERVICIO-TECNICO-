@@ -8,6 +8,8 @@ use propias::ventana::*;
 struct Parlantes {
     r: Option<Reproductor>,
     parte: usize,
+    /// las que ya sonaron completas
+    hechas: [bool; 4],
     seguido: bool,
     error: String,
     salida: Option<String>,
@@ -45,6 +47,7 @@ impl Programa for Parlantes {
     fn tic(&mut self) -> Accion {
         if self.r.as_ref().is_some_and(|r| r.termino()) {
             self.r = None;
+            self.hechas[self.parte] = true;
             if self.seguido && self.parte < 3 {
                 self.tocar(self.parte + 1);
             }
@@ -85,7 +88,8 @@ impl Programa for Parlantes {
         l.parrafo(250, 216, w - 500, 60, &self.error, 14, ROJO);
         let an = (w - 80 - 30) / 4;
         for (i, t) in PARTES.iter().enumerate() {
-            l.boton(i as u32, 40 + i as i32 * (an + 10), 292, an, 40, t, CLARO);
+            let (t, c) = if self.hechas[i] { (format!("✓ {t}"), VERDE) } else { (t.to_string(), CLARO) };
+            l.boton(i as u32, 40 + i as i32 * (an + 10), 292, an, 40, &t, c);
         }
         l.boton(10, 40, 344, an * 2 + 10, 44, "Repetir todo", AZUL);
         l.boton(11, 60 + an * 2, 344, an * 2 + 10, 44, "Parar", GRIS);
@@ -201,7 +205,7 @@ fn main() {
         let m = Micro { g: None, r: None, datos: vec![], pico: 0, hecho: false, error: String::new() };
         correr(Opciones { titulo: "Micrófono - PRUEBAS".into(), ancho: 760, alto: 460, tic_ms: 40, completa: false }, Box::new(m));
     } else {
-        let p = Parlantes { r: None, parte: 0, seguido: false, error: String::new(), salida: salida() };
+        let p = Parlantes { r: None, parte: 0, hechas: [false; 4], seguido: false, error: String::new(), salida: salida() };
         correr(Opciones { titulo: "Sonido - PRUEBAS".into(), ancho: 760, alto: 470, tic_ms: 40, completa: false }, Box::new(p));
     }
 }

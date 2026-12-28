@@ -5,20 +5,24 @@ el envío a la página. Sin ventanas (la ventana está en levantamiento.py).
     Levantamientos\\<Empresa>\\empresa.json           nombre y orden de la visita
     Levantamientos\\<Empresa>\\equipos\\<clave>.json    la ficha de cada equipo (se actualiza si se vuelve a levantar)
     Levantamientos\\<Empresa>\\fichas\\<clave>.pdf      la misma ficha para imprimir
-    Levantamientos\\<Empresa>\\fotos\\<clave>\\   las fotos que agregó el técnico
+    Levantamientos\\<Empresa>\\informes\\<clave>.pdf    el informe completo de hardware
+    Levantamientos\\<Empresa>\\fotos\\<clave>\\   las fotos que agregó el técnico y las de discos, temperaturas y pruebas
     Levantamientos\\<Empresa>\\Reporte <Empresa>.pdf  e  Inventario <Empresa>.csv
 
-No se guardan ni se mandan: claves de Windows u Office, usuarios (solo el nombre que quede en "responsable"), correos, IP, archivos ni capturas de pantalla.
+No se guardan ni se mandan: claves de Windows u Office, usuarios (solo el nombre que quede en "responsable"), correos, IP, archivos ni capturas de pantalla:
+las fotos de discos, temperaturas y pruebas las dibuja el programa propio en un archivo.
 """
 
 from __future__ import annotations
 
 import csv
+import ctypes
 import hashlib
 import io
 import json
 import os
 import re
+import subprocess
 import tempfile
 import time
 import uuid
@@ -28,9 +32,19 @@ import detectar
 import pagina
 import pdf_simple
 import programas
+import reporte
 
 PROGRAMA = "LEVANTAMIENTO"
-TIPOS = ("Portátil", "Escritorio", "Todo en uno", "Mini PC", "Tableta", "Servidor", "Otro")
+TIPOS_PC = ("Portátil", "Escritorio", "Todo en uno", "Mini PC", "Tableta", "Servidor")
+# los que no abren este programa: se agregan a mano con «Otro equipo»
+TIPOS_OTROS = ("Router", "Módem", "ONT / fibra óptica", "Switch", "Punto de acceso WiFi", "Repetidor WiFi", "Firewall",
+               "Controlador de red", "Convertidor de medios", "Antena / radioenlace", "Patch panel", "Rack / gabinete",
+               "Almacenamiento en red (NAS)", "UPS", "Regulador / estabilizador", "PDU / multitoma", "Impresora", "Multifuncional",
+               "Impresora térmica / POS", "Impresora de etiquetas", "Plotter", "Escáner", "Monitor", "Televisor", "Proyector",
+               "Teléfono IP", "Planta telefónica", "Celular", "Cámara de seguridad", "Grabador DVR / NVR", "Control de acceso",
+               "Lector de huella", "Lector de código de barras", "Cajón monedero", "Datáfono", "Terminal POS", "Cliente liviano",
+               "Videoconferencia", "Base / docking", "Disco externo")
+TIPOS = TIPOS_PC + TIPOS_OTROS + ("Otro",)
 ESTADOS_FISICOS = ("Bueno", "Regular", "Malo")
 # revisión que hace el técnico: (id, nombre, programa propio que la prueba o "")
 REVISION = (("pantalla", "Pantalla", "pantalla"), ("teclado", "Teclado", "teclado"),
@@ -127,8 +141,55 @@ def _bateria() -> dict:
     return {k: b.get(k) for k in ("salud", "diseno_mwh", "actual_mwh", "ciclos")} if b else {}
 
 
-def detectar_equipo(discos_exe: str, aviso=lambda txt: None, temperaturas_exe: str = "") -> dict:
-    """Todo lo que se puede saber del equipo sin tocar nada (solo lectura)."""
+def captura(rutas: list[str]) -> bytes:
+    """Las imágenes que dejó un programa propio, una debajo de otra, en un solo JPEG. b"" si no dejó ninguna."""
+    from PIL import Image
+    imgs = []
+    for r in rutas:
+        try:
+            with Image.open(r) as img:
+                imgs.append(img.convert("RGB"))
+        except OSError:
+            pass
+    if not imgs:
+        return b""
+    todo = Image.new("RGB", (max(i.width for i in imgs), sum(i.height for i in imgs)), "white")
+    y = 0
+    for i in imgs:
+        todo.paste(i, (0, y))
+        y += i.height
+    b = io.BytesIO()
+    todo.save(b, "JPEG", quality=85)
+    return b.getvalue()
+
+
+def informe_hardware(exe: str, titulo: str) -> bytes:
+    """El informe completo de hardware (informe.exe) en PDF. b"" si no se pudo."""
+    with tempfile.TemporaryDirectory(prefix="levantamiento_") as d:
+        html, pdf = os.path.join(d, "i.html"), os.path.join(d, "i.pdf")
+        try:
+            subprocess.run([exe, "--salida", html], timeout=90, creationflags=detectar.SIN_VENTANA)
+            pdf_simple.aida_pdf(titulo, pagina.tapar_claves(reporte._leer_html(html)), pdf)
+            with open(pdf, "rb") as fh:
+                return fh.read()
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return b""
+
+
+def equipo_manual(tipo: str, marca: str, modelo: str, serie: str) -> dict:
+    """Un equipo que no abre este programa (router, impresora...): los mismos campos, con lo que escribió el técnico."""
+    return {"manual": True, "marca": marca.strip().upper(), "modelo": modelo.strip(), "serie": serie.strip().upper(), "huella": "",
+            "tipo": tipo, "nombre_red": "", "en_dominio": False, "placa": "", "bios": "", "procesador": "",
+            "ram": {"gb": 0, "modulos": 0, "ranuras": 0, "detalle": ""}, "video": [], "discos": [],
+            "disco_sistema": {"gb": 0, "libre_gb": 0}, "bateria": {}, "temperaturas": {},
+            "windows": {}, "office": {"resultado": "", "texto": ""},
+            "seguridad": {"antivirus": [], "tpm": "", "cifrado": ""}, "software": {}, "red": {"cable": [], "wifi": []},
+            "monitores": [], "impresoras": [], "controladores_error": []}
+
+
+def detectar_equipo(discos_exe: str, aviso=lambda txt: None, temperaturas_exe: str = "", evidencias: dict | None = None) -> dict:
+    """Todo lo que se puede saber del equipo sin tocar nada (solo lectura). En 'evidencias' deja las fotos de discos y temperaturas."""
+    evidencias = {} if evidencias is None else evidencias
     aviso("Leyendo el equipo, los programas y las licencias...")
     with ThreadPoolExecutor(3) as p:
         # las de licencias van una tras otra: dos a la vez y Windows devuelve una vacía (parecería sin activar)
@@ -145,7 +206,11 @@ def detectar_equipo(discos_exe: str, aviso=lambda txt: None, temperaturas_exe: s
         x[k] = detectar._lista(x.get(k))
     tipo = tipo_de_chasis(x.get("chasis") or 0, bool(x.get("servidor")), bool(hw.get("bateria")))
     aviso("Revisando los discos...")
-    propios = detectar.discos_propios(discos_exe) if os.path.isfile(discos_exe) else []
+    propios = []
+    if os.path.isfile(discos_exe):
+        with tempfile.TemporaryDirectory(prefix="levantamiento_") as d:
+            propios = detectar.discos_propios(discos_exe, fotos=d)
+            evidencias["discos"] = captura([os.path.join(d, f"disco-{n}.bmp") for n in range(1, 9)])
     nombres = {"Healthy": "Bueno", "Warning": "En riesgo", "Unhealthy": "Malo"}
     if propios:
         for d in propios:   # sin administrador no se lee el SMART de los SATA: vale lo que diga Windows
@@ -168,7 +233,9 @@ def detectar_equipo(discos_exe: str, aviso=lambda txt: None, temperaturas_exe: s
     temp = {}
     if os.path.isfile(temperaturas_exe):     # de último: ya no hay consultas cargando el procesador
         aviso("Midiendo temperaturas...")
-        temp = detectar.temperaturas(temperaturas_exe)
+        with tempfile.TemporaryDirectory(prefix="levantamiento_") as d:
+            temp = detectar.temperaturas(temperaturas_exe, foto=os.path.join(d, "t.bmp"))
+            evidencias["temperaturas"] = captura([os.path.join(d, "t.bmp")])
     uid = str(x.get("uuid") or "").upper()
     if re.fullmatch(r"[0F-]*|03000200-0400-0500-0006-000700080009", uid):
         uid = ""   # relleno de fábrica: se repite entre equipos distintos
@@ -332,7 +399,10 @@ def _escribir(ruta: str, datos: dict) -> None:
     os.replace(ruta + ".tmp", ruta)
 
 
-MAX_FOTOS = 9     # la página acepta 10 archivos por equipo y uno es la ficha
+MAX_ARCHIVOS = 10     # los que acepta la página por equipo
+MAX_FOTOS = 9         # las del técnico: todas van dentro de la ficha, y aparte las que quepan
+EVIDENCIAS = (("discos", "Estado de los discos"), ("temperaturas", "Temperaturas"), ("teclado", "Prueba de teclado"),
+              ("sonido", "Prueba de sonido"))
 
 
 def foto_liviana(ruta: str) -> bytes:
@@ -423,27 +493,57 @@ class Empresa:
                 pass
         return res
 
-    def _guardar_fotos(self, f: dict, fotos: list[bytes]) -> None:
+    def leer_evidencias(self, f: dict) -> dict[str, bytes]:
+        res = {}
+        for k, n in (f.get("evidencias") or {}).items():
+            try:
+                with open(self.ruta_foto(f, n), "rb") as fh:
+                    res[k] = fh.read()
+            except OSError:
+                pass
+        return res
+
+    def ruta_informe(self, f: dict) -> str:
+        return os.path.join(self.carpeta, "informes", f["clave"] + ".pdf")
+
+    def imagenes(self, f: dict) -> list[tuple[str, bytes]]:
+        """Todo lo que va en la ficha: la evidencia de las pruebas y las fotos del técnico."""
+        ev = self.leer_evidencias(f)
+        return ([(nombre, ev[k]) for k, nombre in EVIDENCIAS if k in ev]
+                + [(f"Foto {n}", b) for n, b in enumerate(self.leer_fotos(f), 1)])
+
+    def _guardar_fotos(self, f: dict, fotos: list[bytes], evidencias: dict[str, bytes]) -> None:
+        for k, b in evidencias.items():
+            if b:
+                f["evidencias"][k] = f"{k}-{hashlib.sha256(b).hexdigest()[:12]}.jpg"
+                self._guardar_foto(self.ruta_foto(f, f["evidencias"][k]), b)
         for b in fotos[:MAX_FOTOS]:
             n = hashlib.sha256(b).hexdigest()[:12] + ".jpg"
             if n in f["fotos"]:
                 continue     # la misma foto dos veces
-            ruta = self.ruta_foto(f, n)
-            if not os.path.isfile(ruta) or os.path.getsize(ruta) != len(b):
-                os.makedirs(os.path.dirname(ruta), exist_ok=True)
-                with open(ruta, "wb") as fh:
-                    fh.write(b)
+            self._guardar_foto(self.ruta_foto(f, n), b)
             f["fotos"].append(n)
+
+    @staticmethod
+    def _guardar_foto(ruta: str, b: bytes) -> None:
+        if not os.path.isfile(ruta) or os.path.getsize(ruta) != len(b):
+            os.makedirs(os.path.dirname(ruta), exist_ok=True)
+            with open(ruta, "wb") as fh:
+                fh.write(b)
 
     def _guardar_ficha(self, f: dict) -> None:
         _escribir(os.path.join(self.carpeta, "equipos", f["clave"] + ".json"), f)
 
     def guardar(self, eq: dict, ficha: dict, revision: dict, tecnico: str, version: str, umbral: int = 60,
-                fotos: list[bytes] = ()) -> dict:
+                fotos: list[bytes] = (), evidencias: dict[str, bytes] | None = None, informe: bytes = b"") -> dict:
         """Guarda (o actualiza) el equipo y rehace su ficha en PDF."""
-        antes = self.buscar(eq)
-        otras = [f for f in self.fichas() if not antes or f["clave"] != antes["clave"]]
         codigo = (ficha.get("codigo") or "").strip()
+        antes = self.buscar(eq)
+        if not eq["serie"] and not eq["huella"]:     # sin nada que lo identifique: el mismo código en el mismo modelo
+            antes = next((f for f in self.fichas() if codigo and not f["equipo"]["serie"] and not f["equipo"]["huella"]
+                          and (f["ficha"].get("codigo") or "").upper() == codigo.upper()
+                          and nombre_equipo(f).upper() == nombre_equipo({"equipo": eq}).upper()), None)
+        otras = [f for f in self.fichas() if not antes or f["clave"] != antes["clave"]]
         if codigo and any((f["ficha"].get("codigo") or "").strip().upper() == codigo.upper() for f in otras):
             raise ValueError(f"El código «{codigo}» ya lo tiene otro equipo de esta empresa")
         if not eq["serie"] and not eq["huella"] and not codigo:
@@ -460,17 +560,21 @@ class Empresa:
         f = {"clave": clave, "fecha": time.strftime("%Y-%m-%d %H:%M:%S"), "tecnico": tecnico, "version": version,
              "equipo": eq, "ficha": {k: str(ficha.get(k) or "").strip() for k, _n in FICHA}, "revision": revision,
              "calificacion": estado, "hallazgos": hallazgos, "orden": dict(self.orden), "cliente": dict(self.cliente),
-             "fotos": [], "envio": nuevo_envio()}
-        self._guardar_fotos(f, list(fotos))
+             "fotos": [], "evidencias": {}, "informe": bool(informe), "envio": nuevo_envio()}
+        self._guardar_fotos(f, list(fotos), evidencias or {})
+        if informe:
+            self._guardar_foto(self.ruta_informe(f), b"")     # siempre el último
+            with open(self.ruta_informe(f), "wb") as fh:
+                fh.write(informe)
         _escribir(os.path.join(self.carpeta, "empresa.json"), {**self.datos, "nombre": self.nombre})
         self._guardar_ficha(f)
         if antes and antes.get("orden") == f["orden"]:     # las que se quitaron de esta visita; las de otras se quedan
-            for n in set(antes.get("fotos") or []) - set(f["fotos"]):
+            for n in _archivos_de(antes) - _archivos_de(f):
                 try:
                     os.remove(self.ruta_foto(f, n))
                 except OSError:
                     pass
-        ficha_pdf(self.nombre, f, os.path.join(self.carpeta, "fichas", clave + ".pdf"))
+        ficha_pdf(self.nombre, f, os.path.join(self.carpeta, "fichas", clave + ".pdf"), self.imagenes(f))
         return f
 
     def reportes(self) -> tuple[str, str]:
@@ -482,6 +586,10 @@ class Empresa:
         inventario_csv(fichas, tabla)
         programas_csv(fichas, os.path.join(self.carpeta, f"Programas {self.nombre}.csv"))
         return pdf, tabla
+
+
+def _archivos_de(f: dict) -> set[str]:
+    return set(f.get("fotos") or []) | set((f.get("evidencias") or {}).values())
 
 
 def nuevo_envio() -> dict:
@@ -519,6 +627,9 @@ def texto_temperaturas(eq: dict) -> str:
 
 def datos_equipo(eq: dict) -> list[tuple[str, str]]:
     """Los datos detectados, listos para mostrar (ventana y PDF)."""
+    if eq.get("manual"):
+        return [("Equipo", " ".join(x for x in (eq["marca"], eq["modelo"]) if x)), ("Tipo", eq["tipo"]),
+                ("Marca", eq["marca"]), ("Modelo", eq["modelo"]), ("Serie", eq["serie"] or "No la trae")]
     ram, w, ds, b, s = eq["ram"], eq["windows"], eq["disco_sistema"], eq["bateria"], eq["seguridad"]
     filas = [("Equipo", " ".join(x for x in (eq["marca"], eq["modelo"]) if x)), ("Serie", eq["serie"] or "No la trae"),
              ("Procesador", eq["procesador"]),
@@ -544,7 +655,7 @@ def datos_equipo(eq: dict) -> list[tuple[str, str]]:
     return [(k, v) for k, v in filas if v]
 
 
-def ficha_pdf(empresa: str, f: dict, ruta: str) -> str:
+def ficha_pdf(empresa: str, f: dict, ruta: str, imagenes: list[tuple[str, bytes]] = ()) -> str:
     os.makedirs(os.path.dirname(ruta), exist_ok=True)
     doc = pdf_simple.Documento()
     doc.escribir(f"FICHA DE EQUIPO - {empresa}", 14, True, "azul")
@@ -565,11 +676,18 @@ def ficha_pdf(empresa: str, f: dict, ruta: str) -> str:
     doc.barra("Revisión del técnico")
     for k, nombre, _p in REVISION:
         doc.fila(nombre, f["revision"].get(k) or RESPUESTAS[0], 9)
-    if f.get("fotos"):
-        doc.fila("Fotos", f"{len(f['fotos'])} (van aparte)", 9)
     doc.espacio(10)
     doc.barra("Hallazgos y recomendaciones")
     _hallazgos(doc, f)
+    if imagenes:
+        doc.nueva_pagina()
+        doc.barra("Fotos y evidencia")
+        for titulo, b in imagenes:
+            doc.espacio(4)
+            try:
+                doc.imagen(b, titulo, 680 if titulo == EVIDENCIAS[0][1] else 330)     # con varios discos es una foto alta
+            except (OSError, ValueError):     # dañada en la memoria: la ficha sale sin ella
+                doc.escribir(f"{titulo}: no se pudo leer", 8, color="gris")
     _software(doc, f["equipo"].get("software") or {})
     return doc.guardar(ruta)
 
@@ -620,7 +738,8 @@ def _hallazgos(doc, f: dict) -> None:
         doc.escribir(h["accion"], 9, sangria=12)
 
 
-def reporte_pdf(empresa: str, fichas: list[dict], ruta: str) -> str:
+def reporte_pdf(empresa: str, fichas: list[dict], ruta: str, memoria: str = "") -> str:
+    """'memoria': de quién son estos equipos, cuando varios llenan la misma orden."""
     doc = pdf_simple.Documento()
     doc.escribir("LEVANTAMIENTO DE EQUIPOS", 16, True, "azul")
     doc.escribir(empresa, 13, True)
@@ -630,6 +749,8 @@ def reporte_pdf(empresa: str, fichas: list[dict], ruta: str) -> str:
     doc.espacio(10)
     doc.barra("Resumen")
     doc.fila("Equipos levantados", str(len(fichas)), 10)
+    if memoria:
+        doc.fila("Memoria", f"{memoria} (solo los equipos de esta memoria)", 10)
     for estado in _COLOR:
         doc.fila(estado, str(sum(1 for f in fichas if f["calificacion"] == estado)), 10)
     tipos = {t: sum(1 for f in fichas if (f["ficha"].get("tipo") or f["equipo"]["tipo"]) == t) for t in TIPOS}
@@ -654,7 +775,7 @@ def reporte_pdf(empresa: str, fichas: list[dict], ruta: str) -> str:
         sitio = " / ".join(v for v in (x.get("sede"), x.get("area"), x.get("responsable")) if v)
         doc.escribir("   ".join(v for v in (f"Código: {x['codigo']}" if x.get("codigo") else "",
                                             f"Serie: {e['serie'] or 'no la trae'}", sitio) if v), 8, color="gris", sangria=12)
-        doc.escribir(f"{e['procesador']}, {e['ram']['gb']} GB de RAM, "
+        doc.escribir(x.get("tipo") or e["tipo"] if e.get("manual") else f"{e['procesador']}, {e['ram']['gb']} GB de RAM, "
                      + (", ".join(f"{d['tipo']} {d['gb']} GB" for d in e["discos"]) or "disco sin dato"), 8, sangria=12)
         for h in f["hallazgos"]:
             doc.escribir(f"- {h['texto']}. {h['accion']}.", 8, sangria=12,
@@ -694,9 +815,9 @@ def inventario_csv(fichas: list[dict], ruta: str) -> str:
             e, x = f["equipo"], f["ficha"]
             w.writerow([celda(v) for v in (
                 x.get("codigo"), x.get("tipo") or e["tipo"], e["marca"], e["modelo"], e["serie"], x.get("sede"), x.get("area"),
-                x.get("responsable"), x.get("nombre_red"), e["procesador"], e["ram"]["gb"],
-                " | ".join(texto_disco(d) for d in e["discos"]), e["bateria"].get("salud"), e["windows"]["nombre"],
-                e["windows"]["licencia"], e["office"]["texto"], ", ".join(a["nombre"] for a in e["seguridad"]["antivirus"]),
+                x.get("responsable"), x.get("nombre_red"), e["procesador"], e["ram"]["gb"] or "",
+                " | ".join(texto_disco(d) for d in e["discos"]), e["bateria"].get("salud"), e["windows"].get("nombre"),
+                e["windows"].get("licencia"), e["office"]["texto"], ", ".join(a["nombre"] for a in e["seguridad"]["antivirus"]),
                 " | ".join(f"{m.get('marca', '')} {m.get('modelo', '')} {m.get('serie', '')}".strip() for m in e["monitores"]),
                 " | ".join(e["impresoras"]), x.get("estado_fisico"), f["calificacion"],
                 " | ".join(h["texto"] for h in f["hallazgos"]), x.get("observaciones"), f["tecnico"], f["fecha"][:10],
@@ -793,27 +914,26 @@ def enviar(clave: str, emp: Empresa, f: dict, pc: str) -> dict:
     destino = {"orden_id": orden["id"]} if orden.get("id") else {"cliente_id": f["cliente"]["id"]}
     pdf = os.path.join(emp.carpeta, "fichas", f["clave"] + ".pdf")
     if not os.path.isfile(pdf):
-        ficha_pdf(emp.nombre, f, pdf)
+        ficha_pdf(emp.nombre, f, pdf, emp.imagenes(f))
     eq = f["equipo"]
     lista = (eq.get("software") or {}).get("programas") or []
     if len(lista) > MAX_PROGRAMAS:     # el tope de la página: salen primero los componentes
         eq = {**eq, "software": {**eq["software"], "programas": sorted(lista, key=lambda p: p["componente"])[:MAX_PROGRAMAS]}}
     archivos = [({"nombre": f"ficha-{f['clave']}.pdf", "tipo": "application/pdf", "tam": os.path.getsize(pdf)}, pdf)]
-    for n in f.get("fotos") or []:
+    if f.get("informe") and os.path.isfile(emp.ruta_informe(f)):
+        archivos.append(({"nombre": f"informe-{f['clave']}.pdf", "tipo": "application/pdf",
+                          "tam": os.path.getsize(emp.ruta_informe(f))}, emp.ruta_informe(f)))
+    ev = f.get("evidencias") or {}
+    for nombre, n in [(k, ev[k]) for k, _t in EVIDENCIAS if k in ev] + [(f"foto-{i}", n) for i, n in enumerate(f.get("fotos") or [], 1)]:
         ruta = emp.ruta_foto(f, n)
-        if os.path.isfile(ruta):
-            archivos.append(({"nombre": f"foto-{len(archivos)}-{f['clave']}.jpg", "tipo": "image/jpeg",
-                              "tam": os.path.getsize(ruta)}, ruta))
+        if os.path.isfile(ruta) and len(archivos) < MAX_ARCHIVOS:     # las que no quepan ya van dentro de la ficha
+            archivos.append(({"nombre": f"{nombre}-{f['clave']}.jpg", "tipo": "image/jpeg", "tam": os.path.getsize(ruta)}, ruta))
     try:
         r = pagina.llamar(clave, "poliza_equipo", **destino, empresa=emp.nombre, envio_id=f["envio"]["id"], pc=pc,
                           programa=PROGRAMA, version=f["version"], fecha=f["fecha"], tecnico=f["tecnico"],
                           equipo=eq, ficha=f["ficha"], revision=f["revision"], calificacion=f["calificacion"],
                           hallazgos=f["hallazgos"], archivos=[a for a, _r in archivos])
-        for pos, url in (r.get("subir") or {}).items():
-            pagina.subir(url, archivos[int(pos)][1], archivos[int(pos)][0]["tipo"])
-        c = pagina.llamar(clave, "poliza_confirmar", envio_id=f["envio"]["id"])
-        if c.get("pendientes"):
-            raise pagina.ErrorPagina(503, "La ficha o las fotos no terminaron de llegar a la página")
+        c = _subir(clave, r, f["envio"]["id"], archivos)
     except pagina.ErrorPagina as e:
         f["envio"].update(estado="pendiente", error=error_texto(e), rechazado=e.codigo in RECHAZO)
         emp._guardar_ficha(f)
@@ -825,4 +945,109 @@ def enviar(clave: str, emp: Empresa, f: dict, pc: str) -> dict:
     if c.get("rechazados"):
         f["envio"]["aviso"] = "La página guardó el equipo, pero no aceptó su ficha o alguna foto."
     emp._guardar_ficha(f)
+    anotar_reporte(emp, destino)
     return r
+
+
+def _subir(clave: str, r: dict, envio_id: str, archivos: list) -> dict:
+    for pos, url in (r.get("subir") or {}).items():
+        pagina.subir(url, archivos[int(pos)][1], archivos[int(pos)][0]["tipo"])
+    c = pagina.llamar(clave, "poliza_confirmar", envio_id=envio_id)
+    if c.get("pendientes"):
+        raise pagina.ErrorPagina(503, "Los reportes o las fotos no terminaron de llegar a la página")
+    return c
+
+
+# el reporte general de cada orden (o empresa) se rehace y se sube cuando cambian sus equipos. Van en su propio archivo:
+# empresa.json lo puede estar cambiando la ventana mientras se envía
+def reportes_pendientes(emp: Empresa) -> list[dict]:
+    return _leer(os.path.join(emp.carpeta, "reportes.json")).get("pendientes") or []
+
+
+def anotar_reporte(emp: Empresa, destino: dict) -> None:
+    p = reportes_pendientes(emp)
+    if destino not in p:
+        _escribir(os.path.join(emp.carpeta, "reportes.json"), {"pendientes": p + [destino]})
+
+
+def del_destino(emp: Empresa, destino: dict) -> list[dict]:
+    """Los equipos de esta memoria que son de esa orden ({orden_id}) o que van directo a esa empresa ({cliente_id})."""
+    return [f for f in emp.fichas() if (f.get("orden") or {}).get("id") == destino.get("orden_id")
+            and ("orden_id" in destino or (f.get("cliente") or {}).get("id") == destino["cliente_id"])]
+
+
+def destino_actual(emp: Empresa) -> dict:
+    """A dónde va lo que se guarde ahora. {} si no se ha elegido, o si la orden se escribió y no se ha enlazado."""
+    if emp.orden.get("orden"):
+        return {"orden_id": emp.orden["id"]} if emp.orden.get("id") else {}
+    return {"cliente_id": emp.cliente["id"]} if emp.cliente.get("id") else {}
+
+
+def cuenta_total(emp: Empresa) -> dict:
+    """{n, hora}: cuántos equipos lleva la orden sumando todas las memorias, lo último que dijo la página. {} si no se sabe."""
+    c = _leer(os.path.join(emp.carpeta, "cuenta.json"))
+    d = destino_actual(emp)
+    return c if d and c.get("destino") == d else {}
+
+
+def anotar_cuenta(emp: Empresa, n) -> None:
+    d = destino_actual(emp)
+    if d and isinstance(n, int):
+        _escribir(os.path.join(emp.carpeta, "cuenta.json"), {"destino": d, "n": n, "hora": time.strftime("%Y-%m-%d %H:%M")})
+
+
+def consultar_cuenta(clave: str, emp: Empresa) -> None:
+    """Varios compañeros llenan la misma orden con memorias distintas: el total solo lo sabe la página."""
+    d = destino_actual(emp)
+    if "orden_id" in d:
+        filas = _buscar_ordenes(clave, "buscar", orden=emp.orden["orden"])
+        anotar_cuenta(emp, next((o.get("levantados") for o in filas if o.get("id") == d["orden_id"]), None))
+    elif d:
+        filas = clientes(clave, "")
+        anotar_cuenta(emp, next((c.get("equipos") for c in filas if c.get("id") == d["cliente_id"]), None))
+
+
+def texto_cuenta(emp: Empresa) -> str:
+    d = destino_actual(emp)
+    fichas = del_destino(emp, d) if d else emp.fichas()
+    falta = sum(1 for f in emp.fichas() if (f.get("envio") or {}).get("estado") != "confirmado")
+    c = cuenta_total(emp)
+    hora = "" if not c else c["hora"][11:] if c["hora"][:10] == time.strftime("%Y-%m-%d") else pagina.fecha_corta(c["hora"])
+    return (f"Esta memoria: {len(fichas)}" + (f" ({falta} sin enviar)" if falta else "")
+            + (f"   Todas: {c['n']} ({hora})" if c else ""))
+
+
+def id_memoria(ruta: str) -> str:
+    """Distingue las memorias de los compañeros aunque tengan el mismo nombre: el número que Windows le da a cada unidad."""
+    n = ctypes.c_uint32()
+    ctypes.windll.kernel32.GetVolumeInformationW(os.path.splitdrive(os.path.abspath(ruta))[0] + "\\", None, 0, ctypes.byref(n),
+                                                 None, None, None, 0)
+    return hashlib.sha256(f"memoria {n.value}".encode()).hexdigest()[:12] if n.value else ""
+
+
+def enviar_reportes(clave: str, emp: Empresa, pc: str, tecnico: str, version: str) -> list[str]:
+    """Sube el reporte general y las tablas de Excel de cada orden con equipos nuevos. -> avisos; lo que falle sigue pendiente."""
+    avisos, faltan = [], []
+    for destino in reportes_pendientes(emp):
+        fichas = del_destino(emp, destino)
+        if not fichas:
+            continue
+        with tempfile.TemporaryDirectory(prefix="levantamiento_") as d:
+            archivos = []
+            for hacer, nombre, tipo in (
+                    (lambda fs, r: reporte_pdf(emp.nombre, fs, r, " - ".join(x for x in (pc, tecnico) if x)), f"Reporte {emp.nombre}.pdf", "application/pdf"),
+                    (inventario_csv, f"Inventario {emp.nombre}.csv", "text/csv"),
+                    (programas_csv, f"Programas {emp.nombre}.csv", "text/csv")):
+                ruta = hacer(fichas, os.path.join(d, nombre))
+                archivos.append(({"nombre": nombre, "tipo": tipo, "tam": os.path.getsize(ruta)}, ruta))
+            envio = str(uuid.uuid4())
+            try:
+                r = pagina.llamar(clave, "poliza_reporte", **destino, empresa=emp.nombre, envio_id=envio, pc=pc, memoria=id_memoria(emp.carpeta), programa=PROGRAMA,
+                                  version=version, fecha=time.strftime("%Y-%m-%d %H:%M:%S"), tecnico=tecnico, equipos=len(fichas),
+                                  archivos=[a for a, _r in archivos])
+                _subir(clave, r, envio, archivos)
+            except pagina.ErrorPagina as e:
+                faltan.append(destino)
+                avisos.append(f"El reporte general no subió y queda pendiente ({error_texto(e).rstrip('.')})")
+    _escribir(os.path.join(emp.carpeta, "reportes.json"), {"pendientes": faltan})
+    return avisos

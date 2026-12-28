@@ -13,6 +13,7 @@ import os
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 import traceback
@@ -22,7 +23,7 @@ import inventario as inv
 import pagina
 import pagina_ui
 
-VERSION = "1.5"
+VERSION = "1.6"
 
 if "__compiled__" in globals():
     BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -139,6 +140,45 @@ class Elegir:
             self.al_elegir(self.lista[s[0]], self.modo.get())
 
 
+class OtroEquipo:
+    """Router, impresora, cámara... lo que no puede abrir este programa: se escribe lo que diga su etiqueta."""
+
+    def __init__(self, app, al_aceptar):
+        self.al_aceptar = al_aceptar
+        t = self.top = tk.Toplevel(app.root)
+        t.title("Agregar otro equipo")
+        t.configure(bg="white", padx=18, pady=14)
+        t.transient(app.root)
+        t.grab_set()
+        tk.Label(t, text="Equipos de red, impresoras, UPS, cámaras y demás.\nEscribe lo que diga su etiqueta.", bg="white",
+                 font=("Segoe UI", 10), justify="left").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        self.vars = {}
+        for i, (k, nombre) in enumerate((("tipo", "Tipo"), ("marca", "Marca"), ("modelo", "Modelo"), ("serie", "Serie (S/N)")), 1):
+            v = self.vars[k] = tk.StringVar()
+            tk.Label(t, text=nombre, bg="white", font=("Segoe UI", 10)).grid(row=i, column=0, sticky="w", pady=3)
+            w = (ttk.Combobox(t, textvariable=v, values=inv.TIPOS_OTROS + inv.TIPOS_PC + ("Otro",), state="readonly", height=18,
+                              width=30, font=("Segoe UI", 11)) if k == "tipo"
+                 else tk.Entry(t, textvariable=v, width=32, font=("Segoe UI", 11), relief="solid", bd=1))
+            w.grid(row=i, column=1, sticky="we", padx=(10, 0), pady=3)
+            if k == "tipo":
+                w.focus_set()
+        self.lbl = tk.Label(t, bg="white", fg="#d93025", font=("Segoe UI", 9), wraplength=360, justify="left")
+        self.lbl.grid(row=5, column=0, columnspan=2, sticky="w", pady=6)
+        pie = tk.Frame(t, bg="white")
+        pie.grid(row=6, column=0, columnspan=2, sticky="e")
+        boton(pie, "Cancelar", t.destroy).pack(side="left", padx=8)
+        boton(pie, "CONTINUAR", self._aceptar, True).pack(side="left")
+        t.bind("<Return>", lambda e: self._aceptar())
+
+    def _aceptar(self):
+        d = {k: v.get().strip() for k, v in self.vars.items()}
+        if not d["tipo"] or not (d["marca"] or d["modelo"]):
+            self.lbl.configure(text="Elige el tipo y escribe la marca o el modelo.")
+            return
+        self.top.destroy()
+        self.al_aceptar(inv.equipo_manual(**d))
+
+
 class App:
     def __init__(self):
         try:
@@ -162,6 +202,8 @@ class App:
         self.eq: dict | None = None
         self.fotos: list[bytes] = []            # ya reducidas; se escriben al guardar
         self.del_pc: dict = {}                  # campos de la ficha que el PC trae escritos
+        self.pc: dict = {}                      # lo de este PC mientras se agrega otro equipo: eq, del_pc, ev, informe
+        self.ev: dict[str, bytes] = {}          # evidencia automática del equipo que se ve: discos, temperaturas, pruebas
         self.guardado = True
         self.enviando = self.saliendo = False
         self.q: queue.Queue = queue.Queue()
@@ -240,6 +282,9 @@ class App:
         pie.pack(side="bottom", fill="x")
         self.btn_guardar = boton(pie, "GUARDAR EQUIPO", self._guardar, True, state="disabled")
         self.btn_guardar.pack(side="right")
+        self.btn_otro = boton(pie, "+ Otro equipo", self._otro, state="disabled")
+        self.btn_otro.pack(side="right", padx=6)
+        self.btn_pc = boton(pie, "Volver a este PC", self._volver)     # se muestra solo con otro equipo
         boton(pie, "Página", self._configurar).pack(side="left")
         self.btn_enviar = boton(pie, "Enviar pendientes", self._enviar)
         self.btn_enviar.pack(side="left", padx=6)
@@ -285,7 +330,8 @@ class App:
             v.trace_add("write", lambda *_: self._cambio())
             tk.Label(der, text=nombre, bg="white", font=("Segoe UI", 9), anchor="w").grid(row=i, column=0, sticky="w")
             valores = {"tipo": inv.TIPOS, "estado_fisico": inv.ESTADOS_FISICOS}.get(k)
-            w = (ttk.Combobox(der, textvariable=v, values=valores, state="readonly", font=("Segoe UI", 10)) if valores
+            w = (ttk.Combobox(der, textvariable=v, values=valores, state="readonly", height=18,
+                              font=("Segoe UI", 10)) if valores
                  else tk.Entry(der, textvariable=v, font=("Segoe UI", 10), relief="solid", bd=1))
             w.grid(row=i, column=1, sticky="we", pady=2, padx=(8, 0))
             if k == "codigo":
@@ -319,29 +365,55 @@ class App:
     def _detectar(self):
         def hilo():
             try:
+                ev: dict[str, bytes] = {}
                 eq = inv.detectar_equipo(os.path.join(PROPIAS, "discos.exe"), lambda t: self.ui_async(self.estado, t),
-                                         os.path.join(PROPIAS, "temperaturas.exe"))
+                                         os.path.join(PROPIAS, "temperaturas.exe"), ev)
+                self.ui_async(self.estado, "Haciendo el informe completo...")
+                informe = inv.informe_hardware(os.path.join(PROPIAS, "informe.exe"), "Informe de hardware - " + (
+                    " ".join(x for x in (eq["marca"], eq["modelo"], eq["serie"]) if x) or "equipo sin marca"))
                 del_pc = inv.ficha_del_pc()
-                self.ui_async(self._detectado, eq, del_pc)
+                self.ui_async(self._detectado, {"eq": eq, "del_pc": del_pc, "ev": ev, "informe": informe})
             except Exception:
                 self.ui_async(self._error, *sys.exc_info())
             self.detectando = False
         self.detectando = True
         threading.Thread(target=hilo, daemon=True).start()
 
-    def _detectado(self, eq, del_pc):
-        self.eq, self.del_pc = eq, del_pc
+    def _detectado(self, pc):
+        self.pc = pc
+        self.btn_otro.configure(state="normal")
+        self._mostrar(pc["eq"], pc["del_pc"])
+        if not es_admin():
+            self.estado(self.lbl_estado["text"] + " Sin permiso de administrador: discos, temperatura, cifrado y TPM pueden salir sin "
+                                                  "dato.", "#b06000")
+
+    def _es_pc(self) -> bool:
+        return bool(self.pc) and self.eq is self.pc["eq"]
+
+    def _seguro(self) -> bool:
+        return self.guardado or messagebox.askyesno("LEVANTAMIENTO", "Este equipo no se ha guardado. ¿Seguir sin guardarlo?",
+                                                    parent=self.root)
+
+    def _otro(self):
+        if self._seguro():
+            OtroEquipo(self, self._mostrar)
+
+    def _volver(self):
+        if self._seguro():
+            self._mostrar(self.pc["eq"], self.pc["del_pc"])
+
+    def _mostrar(self, eq, del_pc=()):
+        self.eq, self.del_pc = eq, dict(del_pc)
+        self.btn_pc.pack_forget() if self._es_pc() else self.btn_pc.pack(side="right")
+        self.tabla.delete(*self.tabla.get_children())
         self.lbl_equipo.configure(text=" ".join(x for x in (eq["marca"], eq["modelo"]) if x) or "Equipo sin marca")
         for fila in inv.datos_equipo(eq)[1:]:
             self.tabla.insert("", "end", values=fila)
         self.btn_guardar.configure(state="normal")
         n = sum(1 for p in (eq.get("software") or {}).get("programas", []) if not p["componente"])
-        self.btn_prog.configure(state="normal", text=f"Programas y licencias ({n})")
+        self.btn_prog.configure(state="normal" if self._es_pc() else "disabled", text=f"Programas y licencias ({n})")
         self._cargar_ficha()
         self.ent_codigo.focus_set()
-        if not es_admin():
-            self.estado(self.lbl_estado["text"] + " Sin permiso de administrador: discos, temperatura, cifrado y TPM pueden salir sin "
-                                                  "dato.", "#b06000")
 
     def _ver_programas(self):
         sw = self.eq.get("software") or {}
@@ -393,11 +465,15 @@ class App:
                                      **self.del_pc}
         for k, v in self.vars.items():
             v.set(base.get(k, ""))
+        pc = self._es_pc()
         for k, v in self.rev.items():
             v.set((f["revision"].get(k) if f else None) or
-                  ("Bien" if k == "red" and pagina_en_linea() or k == "cargador" and con_corriente() else inv.RESPUESTAS[0]))
+                  ("No tiene" if not pc and k not in ("red", "cargador") else
+                   "Bien" if pc and k == "red" and pagina_en_linea() or pc and k == "cargador" and con_corriente() else inv.RESPUESTAS[0]))
         # en otra visita se empieza sin fotos: las de antes ya quedaron con la suya
-        self._poner_fotos(emp.leer_fotos(f) if f and (f.get("orden") or {}) == emp.orden else [])
+        esta = f if f and (f.get("orden") or {}) == emp.orden else None
+        self.ev = {**(emp.leer_evidencias(esta) if esta else {}), **{k: b for k, b in (self.pc["ev"] if pc else {}).items() if b}}
+        self._poner_fotos(emp.leer_fotos(esta) if esta else [])
         self.guardado = bool(f)
         self.estado(f"Este equipo ya se levantó el {pagina.fecha_corta(f['fecha'])}: al guardar se actualiza su ficha." if f else
                     "Listo: completa la ficha y pulsa GUARDAR EQUIPO." + (
@@ -406,7 +482,8 @@ class App:
 
     def _poner_fotos(self, fotos):
         self.fotos = fotos
-        self.btn_fotos.configure(state="normal", text=f"Fotos ({len(fotos)})" if fotos else "Agregar fotos")
+        n = len(fotos) + len(self.ev)
+        self.btn_fotos.configure(state="normal", text=f"Fotos ({n})" if n else "Agregar fotos")
 
     def _ver_fotos(self):
         """Las fotos del equipo: agregar, abrir y quitar."""
@@ -415,16 +492,20 @@ class App:
         t.configure(bg="white", padx=16, pady=12)
         t.transient(self.root)
         t.grab_set()
-        tk.Label(t, text=f"Estado físico, etiqueta de la serie o daños. Hasta {inv.MAX_FOTOS}, en JPG o PNG.\nQue no se vean "
+        tk.Label(t, text=f"Las de discos, temperaturas y pruebas salen solas. Agrega el estado físico,\nla etiqueta de la serie, "
+                         f"la pantalla o daños: hasta {inv.MAX_FOTOS}, en JPG o PNG.\nQue no se vean "
                          "documentos ni la pantalla con información de la empresa.", bg="white", font=("Segoe UI", 9),
                  justify="left").pack(anchor="w")
-        lista = tk.Listbox(t, font=("Segoe UI", 10), height=inv.MAX_FOTOS, width=52, activestyle="none")
+        lista = tk.Listbox(t, font=("Segoe UI", 10), height=inv.MAX_FOTOS + 4, width=52, activestyle="none")
         lista.pack(fill="both", expand=True, pady=8)
         aviso = tk.Label(t, bg="white", fg="#d93025", font=("Segoe UI", 9), wraplength=int(400 * self.escala), justify="left")
         aviso.pack(anchor="w")
 
         def mostrar(msg=""):
             lista.delete(0, "end")
+            for k, nombre in inv.EVIDENCIAS:
+                if k in self.ev:
+                    lista.insert("end", f"{nombre}   (automática)")
             for i, b in enumerate(self.fotos, 1):
                 lista.insert("end", f"Foto {i}   ({max(1, len(b) // 1024)} KB)")
             aviso.configure(text=msg)
@@ -437,8 +518,16 @@ class App:
 
         def quitar():
             if lista.curselection():
+                auto = [k for k, _n in inv.EVIDENCIAS if k in self.ev]
                 i = lista.curselection()[0]
-                self._poner_fotos(self.fotos[:i] + self.fotos[i + 1:])
+                if i < len(auto):
+                    del self.ev[auto[i]]
+                    if self._es_pc():
+                        self.pc["ev"].pop(auto[i], None)
+                    self._poner_fotos(self.fotos)
+                else:
+                    i -= len(auto)
+                    self._poner_fotos(self.fotos[:i] + self.fotos[i + 1:])
                 self.guardado = False
                 mostrar()
         pie = tk.Frame(t, bg="white")
@@ -447,7 +536,7 @@ class App:
         boton(pie, "Quitar", quitar).pack(side="left", padx=6)
         boton(pie, "Listo", t.destroy).pack(side="right")
         mostrar()
-        if not self.fotos:
+        if not self.fotos and not self.ev:
             t.after(200, agregar)
 
     def _agregar_fotos(self, rutas) -> str:
@@ -498,7 +587,33 @@ class App:
         if not os.path.isfile(exe):
             self.estado(f"Falta {PRUEBAS_PROPIAS[cual]} en ProgramData\\PROPIAS: actualiza la memoria.", "#d93025")
             return
-        subprocess.Popen([exe], cwd=PROPIAS)
+        if not self._es_pc():
+            self.estado("«Probar» es para este PC. En los demás equipos marca el resultado a mano.", "#b06000")
+            return
+        if cual == "pantalla":     # se ve con los ojos: una imagen del programa no mostraría una mancha
+            subprocess.Popen([exe], cwd=PROPIAS)
+            return
+
+        def hilo():
+            with tempfile.TemporaryDirectory(prefix="levantamiento_") as d:
+                ruta = os.path.join(d, "p.bmp")
+                try:
+                    subprocess.run([exe, "--foto", ruta], cwd=PROPIAS)
+                    b = inv.captura([ruta])
+                except OSError as e:
+                    self.ui_async(self.estado, f"No se pudo abrir la prueba: {e.strerror or e}", "#d93025")
+                    return
+            if b:
+                self.ui_async(self._probado, cual, b)
+        threading.Thread(target=hilo, daemon=True).start()
+
+    def _probado(self, cual, b):
+        self.pc["ev"][cual] = b
+        if self._es_pc():
+            self.ev[cual] = b
+            self.guardado = False
+            self._poner_fotos(self.fotos)
+            self.estado(f"Quedó la foto de la prueba de {cual}. Marca el resultado: Bien o Falla.")
 
     # ---------------------------------------------------------------- empresa
     def _empresa(self) -> inv.Empresa | None:
@@ -513,9 +628,7 @@ class App:
         if not nombre:
             txt = "Elige la orden o escribe la empresa"
         else:
-            fichas = emp.fichas()
-            falta = sum(1 for f in fichas if (f.get("envio") or {}).get("estado") != "confirmado")
-            txt = f"{len(fichas)} equipo(s)" + (f", {falta} sin enviar" if falta else "")
+            txt = inv.texto_cuenta(emp)
             if emp.cliente and not self.var_orden.get().strip() and not emp.orden.get("orden"):
                 txt += ", directo a la empresa"
         self.lbl_empresa.configure(text=txt)
@@ -557,6 +670,7 @@ class App:
         else:
             emp.enlazar(elegido["orden"], elegido["id"])
             txt = f"Los equipos de {emp.nombre} quedan en la orden {elegido['orden']}."
+        inv.anotar_cuenta(emp, elegido.get("equipos" if modo == "empresa" else "levantados"))
         self._ultima = emp.nombre
         self.var_orden.set(emp.orden.get("orden", ""))
         self.cmb_empresa.configure(values=inv.empresas(RAIZ))
@@ -580,7 +694,8 @@ class App:
         self.var_orden.set(emp.orden.get("orden", ""))     # como la muestra la página: OD-0012
         try:
             f = emp.guardar(self.eq, {k: v.get() for k, v in self.vars.items()}, self._revision(),
-                            self.var_tecnico.get().strip(), VERSION, self.cfg.get("umbral_bateria", 60), self.fotos)
+                            self.var_tecnico.get().strip(), VERSION, self.cfg.get("umbral_bateria", 60), self.fotos, self.ev,
+                            self.pc["informe"] if self._es_pc() else b"")
         except ValueError as e:
             self.estado(str(e), "#d93025")
             return
@@ -599,9 +714,12 @@ class App:
         except OSError:
             aviso = " El reporte de la empresa está abierto: ciérralo y vuelve a guardar para actualizarlo."
         self._cambio_empresa()
-        self.estado(f"Guardado: {f['clave']} ({f['calificacion']}). Ya puedes pasar al siguiente equipo." + aviso,
-                    "#b06000" if aviso else COLOR["Bueno"])
-        if self.clave_pagina and inv.con_destino(f):
+        falta = ("no hay conexión con la página configurada (botón «Página»)" if not (self.cfg.get("pagina") or {}).get("clave") else
+                 "elige la orden o la empresa con «Elegir en la página»" if not inv.con_destino(f) else
+                 "este equipo no tiene internet" if not pagina_en_linea() else "")
+        self.estado(f"{f['clave']} quedó solo en esta memoria, SIN ENVIAR: "
+                    + (falta or "pulsa «Enviar pendientes»") + "." + aviso, "#b06000")
+        if not falta:     # pide el PIN si hace falta; si no lo ponen, queda el aviso de arriba
             self._enviar(solo_nuevos=True)
 
     def _enviar(self, solo_nuevos=False):
@@ -609,7 +727,7 @@ class App:
         if self.enviando or not emp:
             return
         fichas = emp.pendientes()
-        if not fichas:
+        if not fichas and not inv.reportes_pendientes(emp):
             self.estado("No hay equipos pendientes por enviar de esta empresa.")
             return
         if not self._con_clave():
@@ -622,6 +740,7 @@ class App:
         self.enviando = True
         self.btn_enviar.configure(state="disabled")
         clave, pc = self.clave_pagina, (self.cfg.get("pagina") or {}).get("pc", "USB taller")
+        tecnico = self.var_tecnico.get().strip()
 
         def hilo():
             bien, errores = 0, []
@@ -640,6 +759,10 @@ class App:
                         errores.append(f"{f['clave']}: {inv.error_texto(e)}")
                         if e.reintentar or e.codigo == 401:    # sin conexión o clave mala: los demás fallarían igual
                             break
+                else:     # con conexión: el reporte general de la orden, con los equipos que ya van
+                    self.ui_async(self.estado, "Subiendo el reporte general...")
+                    errores += inv.enviar_reportes(clave, emp, pc, tecnico, VERSION)
+                    inv.consultar_cuenta(clave, inv.Empresa(RAIZ, emp.nombre))     # lo que llevan todas las memorias
             except pagina.ErrorPagina as e:
                 errores.append(inv.error_texto(e))
             except ValueError as e:
@@ -654,10 +777,11 @@ class App:
         self.btn_enviar.configure(state="normal")
         self._cambio_empresa()
         if errores:
-            self.estado(f"Enviados {bien} de {total}. {errores[0].rstrip('.')}."
+            self.estado((f"Enviados {bien} de {total}. " if total else "") + f"{errores[0].rstrip('.')}."
                         + (" Lo que falta queda guardado." if bien < total else ""), "#d93025")
         else:
-            self.estado(f"Listo: {bien} equipo(s) en la página.", COLOR["Bueno"])
+            self.estado(f"Listo: {bien} equipo(s) y el reporte general en la página." if bien else
+                        "Listo: el reporte general quedó en la página.", COLOR["Bueno"])
 
     def _abrir(self, que):
         emp = self._empresa()
@@ -689,6 +813,13 @@ class App:
             return
         if self.eq and not self.guardado and not messagebox.askyesno(
                 "LEVANTAMIENTO", "Este equipo no se ha guardado. ¿Cerrar sin guardar?", parent=self.root):
+            return
+        emp = self._empresa()
+        n = len(emp.pendientes()) if emp else 0
+        if n and not messagebox.askyesno(
+                "LEVANTAMIENTO", f"Hay {n} equipo(s) de {emp.nombre} que todavía NO están en la página: solo están en esta memoria.\n\n"
+                "Para subirlos pulsa «Enviar pendientes», en este o en cualquier PC con internet.\n\n¿Cerrar de todos modos?",
+                parent=self.root):
             return
         self.root.destroy()
 

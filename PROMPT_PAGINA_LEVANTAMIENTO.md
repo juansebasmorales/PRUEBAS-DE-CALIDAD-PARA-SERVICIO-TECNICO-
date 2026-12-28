@@ -94,7 +94,7 @@ Solo clientes que son empresa y están activos, por nombre, máximo 100. `poliza
 
 Valores fijos:
 
-- `tipo`: Portátil, Escritorio, Todo en uno, Mini PC, Tableta, Servidor, Otro. Manda el de `ficha`, porque el técnico lo pudo corregir; igual con `nombre_red`.
+- `tipo`: Portátil, Escritorio, Todo en uno, Mini PC, Tableta, Servidor, equipos de red y demás (lista completa en `PROMPT_PAGINA_TEMPERATURAS.md`), Otro. Manda el de `ficha`, porque el técnico lo pudo corregir; igual con `nombre_red`.
 - `estado_fisico`: Bueno, Regular, Malo.
 - `revision`: Sin revisar, Bien, Falla, No tiene.
 - `calificacion`: Bueno, Requiere atención, Crítico.
@@ -156,7 +156,7 @@ Pide `{"envio_id":"uuid"}` y responde `{"ok":true,"pendientes":[]}`. En `pendien
 
 ## Privacidad
 
-- El programa **no manda** claves de producto (ni completas ni los últimos dígitos), usuarios de Windows, contraseñas, correos, direcciones IP, archivos ni capturas de pantalla. No agregues campos para eso.
+- El programa **no manda** claves de producto (ni completas ni los últimos dígitos), usuarios de Windows, contraseñas, correos, direcciones IP, archivos ni capturas de pantalla (las imágenes de discos, temperaturas y pruebas las dibuja el programa con sus propios datos). No agregues campos para eso.
 - `responsable` es opcional; puede ser solo el puesto. Si el PC trae el nombre de quien lo usa, el programa lo propone y el técnico lo revisa antes de guardar. Solo lo ve quien tenga acceso a esa empresa.
 - Las fichas PDF van en almacenamiento privado, con URL firmadas que vencen.
 - La clave `tp_` no debe quedar en registros ni en mensajes de error.
