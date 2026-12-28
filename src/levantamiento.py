@@ -16,13 +16,13 @@ import sys
 import threading
 import tkinter as tk
 import traceback
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import inventario as inv
 import pagina
 import pagina_ui
 
-VERSION = "1.3"
+VERSION = "1.5"
 
 if "__compiled__" in globals():
     BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -160,9 +160,10 @@ class App:
         self.mio = self.cfg.setdefault("levantamiento", {})
         self.clave_pagina: str | None = None    # descifrada con el PIN; solo en memoria
         self.eq: dict | None = None
+        self.fotos: list[bytes] = []            # ya reducidas; se escriben al guardar
         self.del_pc: dict = {}                  # campos de la ficha que el PC trae escritos
         self.guardado = True
-        self.enviando = False
+        self.enviando = self.saliendo = False
         self.q: queue.Queue = queue.Queue()
         self._armar()
         self.root.after(80, self._cola)
@@ -294,6 +295,9 @@ class App:
         tk.Label(tit, text="Revisión rápida", bg="white", fg=AZUL, font=("Segoe UI", 10, "bold")).pack(side="left")
         tk.Button(tit, text="Todo lo que falta: Bien", command=self._todo_bien, relief="flat", bg="#e3e6ea",
                   font=("Segoe UI", 9), padx=8).pack(side="right")
+        self.btn_fotos = tk.Button(tit, text="Fotos", command=self._ver_fotos, relief="flat", bg="#e3e6ea",
+                                   font=("Segoe UI", 9), padx=8, state="disabled")
+        self.btn_fotos.pack(side="right", padx=6)
         caja = tk.Frame(der, bg="white")
         caja.grid(row=len(inv.FICHA) + 1, column=0, columnspan=2, sticky="we")
         self.rev: dict[str, tk.StringVar] = {}
@@ -315,11 +319,14 @@ class App:
     def _detectar(self):
         def hilo():
             try:
-                eq = inv.detectar_equipo(os.path.join(PROPIAS, "discos.exe"), lambda t: self.ui_async(self.estado, t))
+                eq = inv.detectar_equipo(os.path.join(PROPIAS, "discos.exe"), lambda t: self.ui_async(self.estado, t),
+                                         os.path.join(PROPIAS, "temperaturas.exe"))
                 del_pc = inv.ficha_del_pc()
                 self.ui_async(self._detectado, eq, del_pc)
             except Exception:
                 self.ui_async(self._error, *sys.exc_info())
+            self.detectando = False
+        self.detectando = True
         threading.Thread(target=hilo, daemon=True).start()
 
     def _detectado(self, eq, del_pc):
@@ -333,7 +340,7 @@ class App:
         self._cargar_ficha()
         self.ent_codigo.focus_set()
         if not es_admin():
-            self.estado(self.lbl_estado["text"] + " Sin permiso de administrador: discos, cifrado y TPM pueden salir sin "
+            self.estado(self.lbl_estado["text"] + " Sin permiso de administrador: discos, temperatura, cifrado y TPM pueden salir sin "
                                                   "dato.", "#b06000")
 
     def _ver_programas(self):
@@ -389,11 +396,78 @@ class App:
         for k, v in self.rev.items():
             v.set((f["revision"].get(k) if f else None) or
                   ("Bien" if k == "red" and pagina_en_linea() or k == "cargador" and con_corriente() else inv.RESPUESTAS[0]))
+        # en otra visita se empieza sin fotos: las de antes ya quedaron con la suya
+        self._poner_fotos(emp.leer_fotos(f) if f and (f.get("orden") or {}) == emp.orden else [])
         self.guardado = bool(f)
         self.estado(f"Este equipo ya se levantó el {pagina.fecha_corta(f['fecha'])}: al guardar se actualiza su ficha." if f else
                     "Listo: completa la ficha y pulsa GUARDAR EQUIPO." + (
                         f" Tomado del PC, revísalo: {', '.join(n.lower() for k, n in inv.FICHA if k in self.del_pc)}."
                         if self.del_pc else ""), AZUL if f else GRIS)
+
+    def _poner_fotos(self, fotos):
+        self.fotos = fotos
+        self.btn_fotos.configure(state="normal", text=f"Fotos ({len(fotos)})" if fotos else "Agregar fotos")
+
+    def _ver_fotos(self):
+        """Las fotos del equipo: agregar, abrir y quitar."""
+        t = tk.Toplevel(self.root)
+        t.title("Fotos del equipo")
+        t.configure(bg="white", padx=16, pady=12)
+        t.transient(self.root)
+        t.grab_set()
+        tk.Label(t, text=f"Estado físico, etiqueta de la serie o daños. Hasta {inv.MAX_FOTOS}, en JPG o PNG.\nQue no se vean "
+                         "documentos ni la pantalla con información de la empresa.", bg="white", font=("Segoe UI", 9),
+                 justify="left").pack(anchor="w")
+        lista = tk.Listbox(t, font=("Segoe UI", 10), height=inv.MAX_FOTOS, width=52, activestyle="none")
+        lista.pack(fill="both", expand=True, pady=8)
+        aviso = tk.Label(t, bg="white", fg="#d93025", font=("Segoe UI", 9), wraplength=int(400 * self.escala), justify="left")
+        aviso.pack(anchor="w")
+
+        def mostrar(msg=""):
+            lista.delete(0, "end")
+            for i, b in enumerate(self.fotos, 1):
+                lista.insert("end", f"Foto {i}   ({max(1, len(b) // 1024)} KB)")
+            aviso.configure(text=msg)
+
+        def agregar():
+            rutas = filedialog.askopenfilenames(parent=t, title="Elige las fotos",
+                                                filetypes=[("Fotos", "*.jpg *.jpeg *.png *.bmp"), ("Todos", "*.*")])
+            msg = self._agregar_fotos(rutas)
+            mostrar(msg)
+
+        def quitar():
+            if lista.curselection():
+                i = lista.curselection()[0]
+                self._poner_fotos(self.fotos[:i] + self.fotos[i + 1:])
+                self.guardado = False
+                mostrar()
+        pie = tk.Frame(t, bg="white")
+        pie.pack(fill="x", pady=(8, 0))
+        boton(pie, "Agregar", agregar, True).pack(side="left")
+        boton(pie, "Quitar", quitar).pack(side="left", padx=6)
+        boton(pie, "Listo", t.destroy).pack(side="right")
+        mostrar()
+        if not self.fotos:
+            t.after(200, agregar)
+
+    def _agregar_fotos(self, rutas) -> str:
+        """-> aviso de las que no se pudieron agregar"""
+        fotos, malas = list(self.fotos), []
+        for r in rutas:
+            if len(fotos) >= inv.MAX_FOTOS:
+                malas.append(f"Solo caben {inv.MAX_FOTOS} fotos.")
+                break
+            try:
+                b = inv.foto_liviana(r)
+            except Exception:  # noqa: BLE001  (dañada o de un formato que no se lee, como HEIC)
+                malas.append(f"No se pudo abrir {os.path.basename(r)}: usa JPG o PNG.")
+                continue
+            if b not in fotos:
+                fotos.append(b)
+        if fotos != self.fotos:
+            self.guardado = False
+            self._poner_fotos(fotos)
+        return " ".join(malas)
 
     def _revision(self) -> dict:
         return {k: v.get() for k, v in self.rev.items()}
@@ -437,7 +511,7 @@ class App:
         emp = self._empresa()
         nombre = emp.nombre if emp else ""
         if not nombre:
-            txt = "Escribe la empresa"
+            txt = "Elige la orden o escribe la empresa"
         else:
             fichas = emp.fichas()
             falta = sum(1 for f in fichas if (f.get("envio") or {}).get("estado") != "confirmado")
@@ -465,9 +539,13 @@ class App:
         if self._con_clave():
             Elegir(self, self._enlazar, self.var_orden.get())
 
-    def _enlazar(self, elegido: dict, modo: str = "orden"):
-        if modo == "empresa" and not self._empresa():
-            self.var_empresa.set(inv.limpio(elegido["nombre"]))
+    def _enlazar(self, elegido: dict, modo: str = "orden", de_pendientes: bool = False):
+        """La empresa sale de lo elegido en la página. 'de_pendientes': se eligió para equipos ya guardados, que se quedan
+        en su empresa de la memoria."""
+        nombre = inv.limpio(elegido.get("nombre" if modo == "empresa" else "cliente") or "")
+        if nombre and not (de_pendientes and self._empresa()):
+            self.var_empresa.set(nombre)
+            self._cambio_empresa()
         emp = self._empresa()
         if not emp:
             self.estado("Escribe primero el nombre de la empresa y vuelve a elegir la orden.", "#d93025")
@@ -502,7 +580,7 @@ class App:
         self.var_orden.set(emp.orden.get("orden", ""))     # como la muestra la página: OD-0012
         try:
             f = emp.guardar(self.eq, {k: v.get() for k, v in self.vars.items()}, self._revision(),
-                            self.var_tecnico.get().strip(), VERSION, self.cfg.get("umbral_bateria", 60))
+                            self.var_tecnico.get().strip(), VERSION, self.cfg.get("umbral_bateria", 60), self.fotos)
         except ValueError as e:
             self.estado(str(e), "#d93025")
             return
@@ -538,7 +616,7 @@ class App:
             return
         if not solo_nuevos and not all(map(inv.con_destino, fichas)):
             self.estado("Elige la orden o la empresa de estos equipos y vuelve a enviar.", "#b06000")
-            Elegir(self, self._enlazar, self.var_orden.get())
+            Elegir(self, lambda e, modo: self._enlazar(e, modo, True), self.var_orden.get())
             return
         fichas = inv.listos(emp, solo_nuevos)
         self.enviando = True
@@ -593,7 +671,19 @@ class App:
             return
         os.startfile({"pdf": pdf, "csv": tabla, "carpeta": emp.carpeta}[que])
 
+    def _salir_al_terminar(self):
+        if self.detectando:
+            self.estado("Se cierra solo en unos segundos, cuando termine de leer el equipo. No saques la memoria.", "#b06000")
+            self.root.after(300, self._salir_al_terminar)
+        else:
+            self.root.destroy()
+
     def _salir(self):
+        if self.detectando:     # si sacan la memoria ahora, el controlador de temperatura se quedaría en el equipo
+            if not self.saliendo:
+                self.saliendo = True
+                self._salir_al_terminar()
+            return
         if self.enviando and not messagebox.askyesno("LEVANTAMIENTO", "Se están enviando equipos. ¿Cerrar de todos modos? "
                                                      "Lo que falte queda pendiente.", parent=self.root):
             return

@@ -2,6 +2,7 @@
 
 import copy
 import csv
+import io
 import json
 import os
 import tempfile
@@ -62,12 +63,14 @@ class Pagina(BaseHTTPRequestHandler):
             k = (CLIENTE[d["orden_id"]] if "orden_id" in d else d["cliente_id"], e["serie"] or e["huella"] or d["ficha"]["codigo"])
             r = "actualizado" if k in Pagina.equipos else "creado"
             Pagina.equipos[k] = d
-            Pagina.envios[d["envio_id"]] = d["archivos"][0]["tam"]
+            Pagina.envios[d["envio_id"]] = [a["tam"] for a in d["archivos"]]
             url = f"http://127.0.0.1:{self.server.server_port}/{d['envio_id']}"
-            return self._json(200, {"ok": True, "equipo_id": "e" + k[1], "resultado": r, "subir": {"0": url}})
+            faltan = {str(i): f"{url}-{i}" for i in range(len(d["archivos"])) if f"{d['envio_id']}-{i}" not in Pagina.archivos}
+            return self._json(200, {"ok": True, "equipo_id": "e" + k[1], "resultado": r, "subir": faltan})
         if d["accion"] == "poliza_confirmar":
-            falta = len(Pagina.archivos.get(d["envio_id"], b"")) != Pagina.envios[d["envio_id"]]
-            return self._json(200, {"ok": True, "pendientes": [0] if falta else [], "rechazados": Pagina.rechazados})
+            falta = [i for i, tam in enumerate(Pagina.envios[d["envio_id"]])
+                     if len(Pagina.archivos.get(f"{d['envio_id']}-{i}", b"")) != tam]
+            return self._json(200, {"ok": True, "pendientes": falta, "rechazados": Pagina.rechazados})
         return self._json(400, {"ok": False, "motivo": "Acción desconocida"})
 
 
@@ -128,6 +131,19 @@ class Calificar(unittest.TestCase):
         self.assertEqual(self.niveles(bateria={"salud": 40})[0], "Requiere atención")
         self.assertEqual(self.niveles(disco_sistema={"libre_gb": 20})[0], "Requiere atención")
         self.assertEqual(inv.evaluar(equipo(), {"teclado": "Falla"})[0], "Requiere atención")
+
+    def test_temperaturas(self):
+        self.assertEqual(self.niveles(temperaturas={"cpu": 60, "gpu": 50, "frenado": False})[0], "Bueno")
+        for t in ({"cpu": 82, "uso": 10}, {"gpu": 80, "uso": 10}, {"cpu": 95, "uso": 100}, {"frenado": True}):
+            self.assertEqual(self.niveles(temperaturas=t)[0], "Requiere atención", t)
+        for t in ({"cpu": 82, "uso": 90}, {"cpu": 82, "uso": None}, {"cpu": None, "gpu": None, "uso": 0}):
+            self.assertEqual(self.niveles(temperaturas=t)[0], "Bueno", t)
+        self.assertEqual(self.niveles(discos=[{**EQUIPO["discos"][0], "temperatura": 72}])[0], "Requiere atención")
+        d = {"frenado": False, "uso": 7, "notas": [], "sensores": [
+            {"clase": "cpu", "min": 48.4, "max": 90}, {"clase": "cpu", "min": 45, "max": 50}, {"clase": "disco", "min": 40}]}
+        self.assertEqual(inv.detectar.resumen_temperaturas(d), {"cpu": 48, "gpu": None, "uso": 7, "frenado": False, "nota": ""})
+        self.assertEqual(inv.texto_temperaturas(equipo(temperaturas={"cpu": 48, "uso": 7})), "Procesador 48 °C (procesador al 7 % de uso)")
+        self.assertEqual((inv.texto_temperaturas(equipo()), inv.texto_temperaturas(equipo(temperaturas={"cpu": None}))), ("", "Sin dato"))
 
     def test_antivirus(self):
         self.assertTrue(inv.antivirus_activo(397568))     # 0x61100: Defender encendido
@@ -206,8 +222,8 @@ class Guardar(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.emp = inv.Empresa(self.tmp.name, "Empresa: Demo / Cali")
 
-    def guardar(self, eq, **ficha):
-        return self.emp.guardar(eq, {"tipo": "Portátil", "estado_fisico": "Bueno", **ficha}, {}, "Técnico", "1.0")
+    def guardar(self, eq, fotos=(), **ficha):
+        return self.emp.guardar(eq, {"tipo": "Portátil", "estado_fisico": "Bueno", **ficha}, {}, "Técnico", "1.0", fotos=fotos)
 
     def test_mismo_equipo_se_actualiza(self):
         self.guardar(equipo(), area="Ventas")
@@ -233,6 +249,29 @@ class Guardar(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.guardar(equipo(serie="OTRA"), codigo="inv-1")
 
+    def test_fotos_livianas_y_sin_ubicacion(self):
+        from PIL import Image
+        ruta = os.path.join(self.tmp.name, "celular.jpg")
+        exif = Image.Exif()
+        exif[0x0112] = 6                       # tomada con el celular de lado
+        exif.get_ifd(0x8825)[1] = "N"          # ubicación
+        Image.new("RGB", (4000, 3000), "red").save(ruta, exif=exif, comment=b"privado")
+        b = inv.foto_liviana(ruta)
+        with Image.open(io.BytesIO(b)) as img:
+            self.assertEqual((img.size, len(img.getexif())), ((1200, 1600), 0))
+        self.assertNotIn(b"privado", b)
+        self.assertNotIn(b"Exif", b)
+
+    def test_quitar_foto_solo_de_esta_visita(self):
+        self.emp.fijar_orden("OD-0012", "o12")
+        f = self.guardar(equipo(), fotos=[b"uno", b"dos", b"uno"])
+        self.assertEqual(self.emp.leer_fotos(f), [b"uno", b"dos"])
+        f2 = self.guardar(equipo(), fotos=[b"dos"])
+        self.assertFalse(os.path.exists(self.emp.ruta_foto(f, f["fotos"][0])))
+        self.emp.fijar_orden("OD-0013", "o13")
+        self.guardar(equipo())
+        self.assertTrue(os.path.exists(self.emp.ruta_foto(f2, f2["fotos"][0])))
+
     def test_reportes(self):
         for n in range(30):
             self.guardar(equipo(serie=f"S{n:03}", windows={"compilacion": 19045}), observaciones="=1+1")
@@ -242,7 +281,7 @@ class Guardar(unittest.TestCase):
         with open(tabla, encoding="utf-8-sig", newline="") as fh:
             filas = list(csv.reader(fh, delimiter=";"))
         self.assertEqual(len(filas), 31)
-        self.assertEqual({len(f) for f in filas}, {26})
+        self.assertEqual({len(f) for f in filas}, {27})
         self.assertEqual(filas[1][22], "'=1+1")
 
     def test_nombres_de_windows(self):
@@ -311,7 +350,7 @@ class Enviar(Guardar):
         Pagina.rechazados = [0]
         f = self.guardar(equipo())
         inv.enviar("tp_prueba", self.emp, f, "USB")
-        self.assertIn("PDF", f["envio"]["aviso"])
+        self.assertIn("no aceptó", f["envio"]["aviso"])
         self.assertEqual(self.emp.pendientes(), [])
 
     def test_tope_de_programas(self):
@@ -356,6 +395,32 @@ class Enviar(Guardar):
         with self.assertRaises(ValueError):
             inv.enviar("tp_prueba", self.emp, self.guardar(equipo()), "USB")
         self.assertEqual(Pagina.equipos, {})
+
+    def test_sube_ficha_y_fotos(self):
+        f = self.guardar(equipo(), fotos=[b"foto%d" % n for n in range(12)])
+        self.assertEqual(len(f["fotos"]), 9)
+        inv.enviar("tp_prueba", self.emp, f, "USB")
+        a = Pagina.equipos["c1", "PFDEMO01"]["archivos"]
+        self.assertEqual((len(a), a[0]["tipo"], a[1]["nombre"], a[9]["tipo"]), (10, "application/pdf", "foto-1-PFDEMO01.jpg", "image/jpeg"))
+        self.assertEqual(Pagina.archivos[f["envio"]["id"] + "-9"], b"foto8")
+
+    def test_corte_a_mitad_de_las_fotos(self):
+        f = self.guardar(equipo(), fotos=[b"a", b"b"])
+        real, n = pagina.subir, []
+        def cortada(url, ruta, tipo):
+            n.append(url)
+            if len(n) == 2:
+                raise pagina.ErrorPagina(0, "corte")
+            real(url, ruta, tipo)
+        pagina.subir = cortada
+        try:
+            with self.assertRaises(pagina.ErrorPagina):
+                inv.enviar("tp_prueba", self.emp, f, "USB")
+            inv.enviar("tp_prueba", self.emp, self.emp.pendientes()[0], "USB")
+        finally:
+            pagina.subir = real
+        self.assertEqual(len(n), 4)     # la ficha no se sube otra vez
+        self.assertEqual(self.emp.pendientes(), [])
 
     def test_misma_orden(self):
         for a, b in (("od 12", "OD-0012"), ("OD-2567", "OD-2567"), ("12", "12"), ("", "")):

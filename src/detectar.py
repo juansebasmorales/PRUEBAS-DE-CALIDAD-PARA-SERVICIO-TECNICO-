@@ -292,6 +292,41 @@ def crear_perfil_wifi(xml_path: str, ssid: str, clave: str, seguridad: str = "WP
         fh.write(contenido)
 
 
+def temperaturas(exe: str, timeout: int = 90) -> dict:
+    """
+    {cpu, gpu, uso, frenado, nota} en °C, con el uso del procesador en ese momento, con el programa propio (temperaturas.exe --json). La del procesador pide
+    administrador: se pone un controlador y el mismo programa lo quita al terminar.
+    """
+    ruta = os.path.join(tempfile.gettempdir(), f"pruebas_temp_{os.getpid()}.json")
+    try:
+        subprocess.run([exe, "--json", ruta, "--sin-admin"], timeout=timeout, creationflags=SIN_VENTANA)
+        with open(ruta, encoding="utf-8") as fh:
+            d = json.load(fh)
+    except subprocess.TimeoutExpired:
+        try:     # se cortó a la mitad: que no quede el controlador puesto
+            subprocess.run([exe, "--limpiar", "--sin-admin"], timeout=60, creationflags=SIN_VENTANA)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return {}
+    except (OSError, ValueError):
+        return {}
+    finally:
+        try:
+            os.remove(ruta)
+        except OSError:
+            pass
+    return resumen_temperaturas(d)
+
+
+def resumen_temperaturas(d: dict) -> dict:
+    """La mínima de los segundos medidos es la del equipo quieto: los portátiles dan picos de un instante."""
+    def menor(clase):
+        v = [s["min"] for s in d.get("sensores") or [] if s.get("clase") == clase and s.get("min", 0) > 0]
+        return round(max(v)) if v else None
+    return {"cpu": menor("cpu"), "gpu": menor("gpu"), "uso": d.get("uso"), "frenado": bool(d.get("frenado")),
+            "nota": "; ".join(d.get("notas") or [])}
+
+
 def discos_propios(exe: str, timeout: int = 60) -> list[dict]:
     """Estado de los discos con el programa propio (discos.exe --json). [] si no se pudo."""
     ruta = os.path.join(tempfile.gettempdir(), f"pruebas_discos_{os.getpid()}.json")

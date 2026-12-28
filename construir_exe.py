@@ -89,7 +89,7 @@ def compilar(nombre: str) -> bool:
            # (LEVANTAMIENTO usa la carpeta temporal, que se borra al cerrar: no deja nada en los equipos de la empresa)
            *([] if nombre == "LEVANTAMIENTO" else ["--onefile-tempdir-spec={CACHE_DIR}/" + nombre + "/" + ver + "-"
                                                    + time.strftime("%Y%m%d%H%M%S")]),
-           "--include-module=PIL.ImageGrab", "--include-module=PIL.JpegImagePlugin",
+           "--include-module=PIL.ImageGrab", "--include-module=PIL.JpegImagePlugin", "--include-module=PIL.PngImagePlugin", "--include-module=PIL.BmpImagePlugin",
            "--nofollow-import-to=numpy", "--nofollow-import-to=PIL.ImageQt", "--nofollow-import-to=PIL.ImageTk",
            "--company-name=Servicio tecnico", "--product-name=" + nombre, "--file-version=" + v4,
            "--product-version=" + v4, "--file-description=" + descripcion,

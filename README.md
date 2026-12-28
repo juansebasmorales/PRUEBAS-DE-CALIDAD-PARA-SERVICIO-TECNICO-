@@ -1,4 +1,4 @@
-# PRUEBAS v24.2 — recorrido de diagnóstico con evidencia automática
+# PRUEBAS v24.3 — recorrido de diagnóstico con evidencia automática
 
 `PRUEBAS.exe` guía al técnico por todas las pruebas de un equipo, **detecta sola** todo lo que se puede detectar
 y **toma una foto de la pantalla** como evidencia de cada prueba. Al terminar deja el checklist en HTML con las
@@ -76,12 +76,13 @@ pulsa **PROBAR ESTA** (o doble clic); se pueden correr las que se quiera, en cua
 
 `LEVANTAMIENTO.exe` va en la misma carpeta y hace el inventario de los equipos de una empresa. Se escribe la empresa y la
 orden de la visita (OD), y se abre en cada equipo:
-detecta solo el hardware, la salud de discos y batería, Windows, antivirus, firewall, monitores, impresoras, los programas
-instalados y las licencias (solo lee, no instala nada). El técnico pone código, sede, área, responsable y una revisión rápida, y **GUARDAR EQUIPO**.
+detecta solo el hardware, la salud de discos y batería, las temperaturas, Windows, antivirus, firewall, monitores, impresoras, los programas
+instalados y las licencias (solo lee; para la temperatura del
+procesador pone el controlador PawnIO unos segundos y lo quita, solo si hay permiso de administrador). El técnico pone código, sede, área, responsable y una revisión rápida, y **GUARDAR EQUIPO**.
 
 - Lo que el PC traiga escrito se llena solo: etiqueta de inventario de la BIOS, descripción de Windows, nombre de quien lo usa y,
   en un dominio, sede y área. El técnico lo revisa. Internet y cargador se marcan solos si están funcionando.
-- **Elegir en la página**: una orden o directo a la empresa. Sin internet se escribe el número de la orden y se enlaza al enviar.
+- **Elegir en la página**: una orden o directo a la empresa. El nombre de la empresa se llena solo. Sin internet se escribe el número de la orden y se enlaza al enviar.
   Solo sirven las OD abiertas. Si la página rechaza un equipo se muestra su motivo y no se reenvía solo: se corrige y se pulsa
   **Enviar pendientes**. Todos los equipos de
   la visita quedan en esa orden y en su empresa. Otra visita usa otra orden y no cambia la anterior.
@@ -89,8 +90,11 @@ instalados y las licencias (solo lee, no instala nada). El técnico pone código
 - En `Levantamientos\<Empresa>\` quedan la ficha PDF de cada equipo, el reporte general en PDF y el inventario para Excel.
 - `Programas <Empresa>.csv`: un renglón por programa y equipo. Marca los que necesitan licencia, los que ya no tienen soporte
   y los de acceso remoto. **Nunca guarda claves de producto**, solo el tipo y el estado de cada licencia.
+- **Agregar fotos**: hasta 9 por equipo (JPG o PNG), del estado físico, la etiqueta o un daño. Se reducen y se les quita la
+  ubicación. Quedan en `fotos\<equipo>` y suben a la página junto a la ficha.
 - Califica cada equipo: Bueno, Requiere atención o Crítico, con lo que se recomienda.
-- Pide administrador; si la empresa no lo da, sigue, pero discos, cifrado y TPM pueden salir sin dato.
+- Pide administrador; si la empresa no lo da, sigue, pero discos, temperatura del procesador, cifrado y TPM
+  pueden salir sin dato.
 - Usa la misma conexión con la página (clave y PIN de `config.json`). El contrato está en `PROMPT_PAGINA_LEVANTAMIENTO.md` (la página lo cumple desde el 28/12/2026);
   sin internet queda pendiente y se manda con **Enviar pendientes**.
 - `Levantamientos` nunca se publica en Drive ni en GitHub.

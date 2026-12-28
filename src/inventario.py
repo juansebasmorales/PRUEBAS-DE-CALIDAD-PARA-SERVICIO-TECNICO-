@@ -5,6 +5,7 @@ el envío a la página. Sin ventanas (la ventana está en levantamiento.py).
     Levantamientos\\<Empresa>\\empresa.json           nombre y orden de la visita
     Levantamientos\\<Empresa>\\equipos\\<clave>.json    la ficha de cada equipo (se actualiza si se vuelve a levantar)
     Levantamientos\\<Empresa>\\fichas\\<clave>.pdf      la misma ficha para imprimir
+    Levantamientos\\<Empresa>\\fotos\\<clave>\\   las fotos que agregó el técnico
     Levantamientos\\<Empresa>\\Reporte <Empresa>.pdf  e  Inventario <Empresa>.csv
 
 No se guardan ni se mandan: claves de Windows u Office, usuarios (solo el nombre que quede en "responsable"), correos, IP, archivos ni capturas de pantalla.
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 import os
 import re
@@ -125,7 +127,7 @@ def _bateria() -> dict:
     return {k: b.get(k) for k in ("salud", "diseno_mwh", "actual_mwh", "ciclos")} if b else {}
 
 
-def detectar_equipo(discos_exe: str, aviso=lambda txt: None) -> dict:
+def detectar_equipo(discos_exe: str, aviso=lambda txt: None, temperaturas_exe: str = "") -> dict:
     """Todo lo que se puede saber del equipo sin tocar nada (solo lectura)."""
     aviso("Leyendo el equipo, los programas y las licencias...")
     with ThreadPoolExecutor(3) as p:
@@ -163,6 +165,10 @@ def detectar_equipo(discos_exe: str, aviso=lambda txt: None) -> dict:
     if tipo in ("Portátil", "Tableta") and hw.get("bateria"):
         aviso("Revisando la batería...")
         bateria = _bateria()
+    temp = {}
+    if os.path.isfile(temperaturas_exe):     # de último: ya no hay consultas cargando el procesador
+        aviso("Midiendo temperaturas...")
+        temp = detectar.temperaturas(temperaturas_exe)
     uid = str(x.get("uuid") or "").upper()
     if re.fullmatch(r"[0F-]*|03000200-0400-0500-0006-000700080009", uid):
         uid = ""   # relleno de fábrica: se repite entre equipos distintos
@@ -178,7 +184,7 @@ def detectar_equipo(discos_exe: str, aviso=lambda txt: None) -> dict:
                 "detalle": hw.get("ram", "")},
         "video": [str(g) for g in hw["gpu"] if g], "discos": discos,
         "disco_sistema": {"gb": x.get("sistema_gb") or 0, "libre_gb": x.get("sistema_libre_gb") or 0},
-        "bateria": bateria,
+        "bateria": bateria, "temperaturas": temp,
         "windows": {"nombre": hw.get("sistema", ""), "version": x.get("version_windows", ""),
                     "compilacion": x.get("compilacion") or 0, "edicion": x.get("edicion", ""),
                     "servidor": bool(x.get("servidor")), "activado": lic.get("estado") == 1,
@@ -247,6 +253,17 @@ def evaluar(eq: dict, revision: dict, fisico: str = "", umbral_bateria: int = 60
             nota("atencion", f"Al SSD {d['modelo']} le queda {d['vida']} % de vida", "Programar el cambio del SSD")
         if d["tipo"] == "HDD" and "C:" in (d.get("unidades") or ""):
             nota("sugerencia", "Windows está en un disco mecánico (HDD)", "Cambiar a SSD: es lo que más acelera el equipo")
+        t = d.get("temperatura")
+        if isinstance(t, (int, float)) and t >= (55 if d["tipo"] == "HDD" else 70):
+            nota("atencion", f"Disco caliente: {nombre}, {t} °C", "Revisar la ventilación del equipo")
+    temp = eq.get("temperaturas") or {}
+    quieto = temp.get("uso") is not None and temp["uso"] < 40     # ocupado se calienta y no es una falla
+    if (temp.get("cpu") or 0) >= (75 if quieto else 92):
+        nota("atencion", f"Procesador caliente: {temp['cpu']} °C" + (f" con solo {temp['uso']:.0f} % de uso" if quieto else ""), "Mantenimiento: limpieza y cambio de pasta térmica")
+    elif temp.get("frenado"):
+        nota("atencion", "El procesador se está frenando por calor", "Mantenimiento: limpieza y cambio de pasta térmica")
+    if (temp.get("gpu") or 0) >= (75 if quieto else 88):
+        nota("atencion", f"Tarjeta de video caliente: {temp['gpu']} °C", "Mantenimiento: limpieza de la tarjeta de video")
     ds = eq.get("disco_sistema") or {}
     if ds.get("gb") and ds.get("libre_gb", 0) / ds["gb"] < 0.10:
         nota("atencion", f"Disco de Windows casi lleno: {ds['libre_gb']} GB libres de {ds['gb']}",
@@ -315,6 +332,22 @@ def _escribir(ruta: str, datos: dict) -> None:
     os.replace(ruta + ".tmp", ruta)
 
 
+MAX_FOTOS = 9     # la página acepta 10 archivos por equipo y uno es la ficha
+
+
+def foto_liviana(ruta: str) -> bytes:
+    """La foto derecha, reducida y sin los datos del celular (ubicación, fecha, modelo)."""
+    from PIL import Image, ImageOps
+    with Image.open(ruta) as img:
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        img.thumbnail((1600, 1600))
+        limpia = Image.new("RGB", img.size)     # solo los puntos: nada de lo que traiga pegado el archivo
+        limpia.paste(img)
+        b = io.BytesIO()
+        limpia.save(b, "JPEG", quality=82)
+    return b.getvalue()
+
+
 class Empresa:
     def __init__(self, raiz: str, nombre: str):
         self.nombre = limpio(nombre)
@@ -377,10 +410,36 @@ class Empresa:
     def pendientes(self) -> list[dict]:
         return [f for f in self.fichas() if (f.get("envio") or {}).get("estado") != "confirmado"]
 
+    def ruta_foto(self, f: dict, nombre: str) -> str:
+        return os.path.join(self.carpeta, "fotos", f["clave"], os.path.basename(nombre))
+
+    def leer_fotos(self, f: dict) -> list[bytes]:
+        res = []
+        for n in f.get("fotos") or []:
+            try:
+                with open(self.ruta_foto(f, n), "rb") as fh:
+                    res.append(fh.read())
+            except OSError:
+                pass
+        return res
+
+    def _guardar_fotos(self, f: dict, fotos: list[bytes]) -> None:
+        for b in fotos[:MAX_FOTOS]:
+            n = hashlib.sha256(b).hexdigest()[:12] + ".jpg"
+            if n in f["fotos"]:
+                continue     # la misma foto dos veces
+            ruta = self.ruta_foto(f, n)
+            if not os.path.isfile(ruta) or os.path.getsize(ruta) != len(b):
+                os.makedirs(os.path.dirname(ruta), exist_ok=True)
+                with open(ruta, "wb") as fh:
+                    fh.write(b)
+            f["fotos"].append(n)
+
     def _guardar_ficha(self, f: dict) -> None:
         _escribir(os.path.join(self.carpeta, "equipos", f["clave"] + ".json"), f)
 
-    def guardar(self, eq: dict, ficha: dict, revision: dict, tecnico: str, version: str, umbral: int = 60) -> dict:
+    def guardar(self, eq: dict, ficha: dict, revision: dict, tecnico: str, version: str, umbral: int = 60,
+                fotos: list[bytes] = ()) -> dict:
         """Guarda (o actualiza) el equipo y rehace su ficha en PDF."""
         antes = self.buscar(eq)
         otras = [f for f in self.fichas() if not antes or f["clave"] != antes["clave"]]
@@ -401,9 +460,16 @@ class Empresa:
         f = {"clave": clave, "fecha": time.strftime("%Y-%m-%d %H:%M:%S"), "tecnico": tecnico, "version": version,
              "equipo": eq, "ficha": {k: str(ficha.get(k) or "").strip() for k, _n in FICHA}, "revision": revision,
              "calificacion": estado, "hallazgos": hallazgos, "orden": dict(self.orden), "cliente": dict(self.cliente),
-             "envio": nuevo_envio()}
+             "fotos": [], "envio": nuevo_envio()}
+        self._guardar_fotos(f, list(fotos))
         _escribir(os.path.join(self.carpeta, "empresa.json"), {**self.datos, "nombre": self.nombre})
         self._guardar_ficha(f)
+        if antes and antes.get("orden") == f["orden"]:     # las que se quitaron de esta visita; las de otras se quedan
+            for n in set(antes.get("fotos") or []) - set(f["fotos"]):
+                try:
+                    os.remove(self.ruta_foto(f, n))
+                except OSError:
+                    pass
         ficha_pdf(self.nombre, f, os.path.join(self.carpeta, "fichas", clave + ".pdf"))
         return f
 
@@ -439,7 +505,16 @@ def nombre_equipo(f: dict) -> str:
 
 def texto_disco(d: dict) -> str:
     vida = f", {d['vida']} % de vida" if d.get("vida") is not None else ""
-    return f"{d['tipo']} {d['modelo']} {d['gb']} GB: {d['salud']}{vida}"
+    horas = f", {d['horas']} horas de uso" if d.get("horas") else ""
+    grados = f", {d['temperatura']} °C" if d.get("temperatura") else ""
+    return f"{d['tipo']} {d['modelo']} {d['gb']} GB: {d['salud']}{vida}{horas}{grados}"
+
+
+def texto_temperaturas(eq: dict) -> str:
+    t = eq.get("temperaturas") or {}
+    v = [f"{n} {t[k]} °C" for k, n in (("cpu", "Procesador"), ("gpu", "video")) if t.get(k)]
+    uso = f" (procesador al {t['uso']:.0f} % de uso)" if t.get("uso") is not None else ""
+    return ", ".join(v) + uso if v else "Sin dato" if t else ""
 
 
 def datos_equipo(eq: dict) -> list[tuple[str, str]]:
@@ -450,6 +525,7 @@ def datos_equipo(eq: dict) -> list[tuple[str, str]]:
              ("Memoria RAM", ram["detalle"] + (f" de {ram['ranuras']} ranuras" if ram["ranuras"] else "")),
              ("Placa base", eq["placa"]), ("BIOS", eq["bios"]), ("Video", ", ".join(eq["video"]))]
     filas += [("Disco", texto_disco(d)) for d in eq["discos"]]
+    filas.append(("Temperaturas", texto_temperaturas(eq)))
     if ds["gb"]:
         filas.append(("Espacio de Windows", f"{ds['libre_gb']} GB libres de {ds['gb']}"))
     if b.get("salud") is not None:
@@ -489,6 +565,8 @@ def ficha_pdf(empresa: str, f: dict, ruta: str) -> str:
     doc.barra("Revisión del técnico")
     for k, nombre, _p in REVISION:
         doc.fila(nombre, f["revision"].get(k) or RESPUESTAS[0], 9)
+    if f.get("fotos"):
+        doc.fila("Fotos", f"{len(f['fotos'])} (van aparte)", 9)
     doc.espacio(10)
     doc.barra("Hallazgos y recomendaciones")
     _hallazgos(doc, f)
@@ -610,7 +688,8 @@ def inventario_csv(fichas: list[dict], ruta: str) -> str:
         w = csv.writer(fh, delimiter=";")
         w.writerow(["Código", "Tipo", "Marca", "Modelo", "Serie", "Sede", "Área", "Responsable o puesto", "Nombre en la red",
                     "Procesador", "RAM (GB)", "Discos", "Batería (%)", "Windows", "Licencia de Windows", "Office", "Antivirus",
-                    "Monitores", "Impresoras", "Estado físico", "Calificación", "Hallazgos", "Observaciones", "Técnico", "Fecha", "Orden"])
+                    "Monitores", "Impresoras", "Estado físico", "Calificación", "Hallazgos", "Observaciones", "Técnico", "Fecha", "Orden",
+                    "Temp. procesador (°C)"])
         for f in fichas:
             e, x = f["equipo"], f["ficha"]
             w.writerow([celda(v) for v in (
@@ -621,7 +700,7 @@ def inventario_csv(fichas: list[dict], ruta: str) -> str:
                 " | ".join(f"{m.get('marca', '')} {m.get('modelo', '')} {m.get('serie', '')}".strip() for m in e["monitores"]),
                 " | ".join(e["impresoras"]), x.get("estado_fisico"), f["calificacion"],
                 " | ".join(h["texto"] for h in f["hallazgos"]), x.get("observaciones"), f["tecnico"], f["fecha"][:10],
-                (f.get("orden") or {}).get("orden"))])
+                (f.get("orden") or {}).get("orden"), (e.get("temperaturas") or {}).get("cpu"))])
     return ruta
 
 
@@ -719,17 +798,22 @@ def enviar(clave: str, emp: Empresa, f: dict, pc: str) -> dict:
     lista = (eq.get("software") or {}).get("programas") or []
     if len(lista) > MAX_PROGRAMAS:     # el tope de la página: salen primero los componentes
         eq = {**eq, "software": {**eq["software"], "programas": sorted(lista, key=lambda p: p["componente"])[:MAX_PROGRAMAS]}}
-    archivo = {"nombre": f"ficha-{f['clave']}.pdf", "tipo": "application/pdf", "tam": os.path.getsize(pdf)}
+    archivos = [({"nombre": f"ficha-{f['clave']}.pdf", "tipo": "application/pdf", "tam": os.path.getsize(pdf)}, pdf)]
+    for n in f.get("fotos") or []:
+        ruta = emp.ruta_foto(f, n)
+        if os.path.isfile(ruta):
+            archivos.append(({"nombre": f"foto-{len(archivos)}-{f['clave']}.jpg", "tipo": "image/jpeg",
+                              "tam": os.path.getsize(ruta)}, ruta))
     try:
         r = pagina.llamar(clave, "poliza_equipo", **destino, empresa=emp.nombre, envio_id=f["envio"]["id"], pc=pc,
                           programa=PROGRAMA, version=f["version"], fecha=f["fecha"], tecnico=f["tecnico"],
                           equipo=eq, ficha=f["ficha"], revision=f["revision"], calificacion=f["calificacion"],
-                          hallazgos=f["hallazgos"], archivos=[archivo])
-        for _pos, url in (r.get("subir") or {}).items():
-            pagina.subir(url, pdf, archivo["tipo"])
+                          hallazgos=f["hallazgos"], archivos=[a for a, _r in archivos])
+        for pos, url in (r.get("subir") or {}).items():
+            pagina.subir(url, archivos[int(pos)][1], archivos[int(pos)][0]["tipo"])
         c = pagina.llamar(clave, "poliza_confirmar", envio_id=f["envio"]["id"])
         if c.get("pendientes"):
-            raise pagina.ErrorPagina(503, "La ficha no terminó de llegar a la página")
+            raise pagina.ErrorPagina(503, "La ficha o las fotos no terminaron de llegar a la página")
     except pagina.ErrorPagina as e:
         f["envio"].update(estado="pendiente", error=error_texto(e), rechazado=e.codigo in RECHAZO)
         emp._guardar_ficha(f)
@@ -739,6 +823,6 @@ def enviar(clave: str, emp: Empresa, f: dict, pc: str) -> dict:
     for k in ("error", "rechazado"):
         f["envio"].pop(k, None)
     if c.get("rechazados"):
-        f["envio"]["aviso"] = "La página guardó el equipo, pero no aceptó su ficha en PDF."
+        f["envio"]["aviso"] = "La página guardó el equipo, pero no aceptó su ficha o alguna foto."
     emp._guardar_ficha(f)
     return r

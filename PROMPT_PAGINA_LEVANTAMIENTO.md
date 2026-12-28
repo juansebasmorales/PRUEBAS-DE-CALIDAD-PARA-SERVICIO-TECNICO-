@@ -59,6 +59,7 @@ Solo clientes que son empresa y están activos, por nombre, máximo 100. `poliza
                 "vida": 95, "horas": 1200, "temperatura": 40, "motivos": []}],
     "disco_sistema": {"gb": 476, "libre_gb": 200},
     "bateria": {"salud": 90, "diseno_mwh": 45000, "actual_mwh": 40500, "ciclos": "120"},
+    "temperaturas": {"cpu": 48, "gpu": 41, "uso": 8, "frenado": false, "nota": ""},
     "windows": {"nombre": "Microsoft Windows 11 Pro 64 bits (build 26200)", "version": "25H2", "compilacion": 26200,
                 "edicion": "Professional", "servidor": false, "activado": true, "licencia": "Activado",
                 "instalado": "2025-03-01", "ultima_actualizacion": "2026-12-11"},
@@ -81,7 +82,8 @@ Solo clientes que son empresa y están activos, por nombre, máximo 100. `poliza
                "cargador": "No tiene"},
   "calificacion": "Requiere atención",
   "hallazgos": [{"nivel": "atencion", "texto": "Teclado: falla", "accion": "Reparar o cambiar: teclado"}],
-  "archivos": [{"nombre": "ficha-PFDEMO01.pdf", "tipo": "application/pdf", "tam": 21000}]
+  "archivos": [{"nombre": "ficha-PFDEMO01.pdf", "tipo": "application/pdf", "tam": 21000},
+               {"nombre": "foto-1-PFDEMO01.jpg", "tipo": "image/jpeg", "tam": 300000}]
 }
 ```
 

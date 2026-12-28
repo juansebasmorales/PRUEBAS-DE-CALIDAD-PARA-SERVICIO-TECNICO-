@@ -1,6 +1,7 @@
 //! Todas las temperaturas del equipo en una ventana: procesador y sus núcleos, chipset, tarjetas de video, discos y
 //! sensores de la placa. Guarda mínimo y máximo desde que se abre.
 //!   --resultado archivo   deja ahí las lecturas (se actualiza cada 2 segundos)
+//!   --json archivo        sin ventana: mide unos segundos, quita el controlador, deja las lecturas y termina
 //!   --limpiar             quita el controlador si quedó puesto por PRUEBAS y termina
 #![windows_subsystem = "windows"]
 
@@ -29,6 +30,8 @@ struct Datos {
     filas: Vec<Fila>,
     notas: Vec<String>,
     uso: Option<f64>,
+    /// (suma, cuántas) para el uso medio
+    usos: (f64, u32),
     rendimiento: Option<f64>,
     frenando: bool,
     freno_visto: bool,
@@ -61,10 +64,11 @@ impl Datos {
                     json_txt(&f.grupo), f.clase, json_txt(&f.nombre), f.ahora, f.min, f.max)
         }).collect();
         let notas: Vec<String> = self.notas.iter().map(|n| json_txt(n)).collect();
-        format!("{{\"segundos\":{segundos},\"gpu_integrada\":{},\"cpu_max\":{},\"gpu_max\":{},\"disco_max\":{},\"frenado\":{},\
+        format!("{{\"segundos\":{segundos},\"gpu_integrada\":{},\"cpu_max\":{},\"gpu_max\":{},\"disco_max\":{},\"uso\":{},\"frenado\":{},\
                  \"notas\":[{}],\"sensores\":[{}]}}",
                 self.integrada, json_num(self.mayor("cpu", |f| f.max)), json_num(self.mayor("gpu", |f| f.max)),
-                json_num(self.mayor("disco", |f| f.max)), self.freno_visto, notas.join(","), filas.join(","))
+                json_num(self.mayor("disco", |f| f.max)),
+                json_num((self.usos.1 > 0).then(|| (self.usos.0 / self.usos.1 as f64).round())), self.freno_visto, notas.join(","), filas.join(","))
     }
 }
 
@@ -109,6 +113,9 @@ fn medir(datos: Arc<Mutex<Datos>>, parar: Arc<AtomicBool>, resultado: Option<Str
                 d.poner("Placa base", "placa", &format!("Zona térmica {n}"), t, (85.0, 100.0));
             }
             d.uso = cont.uso();
+            if let Some(u) = d.uso {
+                d.usos = (d.usos.0 + u, d.usos.1 + 1);
+            }
             d.rendimiento = cont.rendimiento();
             d.frenando = c.frenando;
             d.freno_visto |= c.frenando;
@@ -281,6 +288,19 @@ fn main() {
         return;
     }
     let (datos, parar, inicio) = (Arc::new(Mutex::new(Datos::default())), Arc::new(AtomicBool::new(false)), Instant::now());
+    if let Some(ruta) = argumento("--json") {
+        let (d, p) = (datos.clone(), parar.clone());
+        std::thread::spawn(move || {
+            while !d.lock().unwrap().listo {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::thread::sleep(Duration::from_secs(6));
+            p.store(true, Relaxed);
+        });
+        medir(datos.clone(), parar, None, inicio);
+        let _ = std::fs::write(ruta, datos.lock().unwrap().json(inicio.elapsed().as_secs()));
+        return;
+    }
     let (d, p) = (datos.clone(), parar.clone());
     let hilo = std::thread::spawn(move || medir(d, p, argumento("--resultado"), inicio));
     let a = App { datos, parar, hilo: Some(hilo), inicio, desde: 0, cuenta: 0 };
