@@ -23,7 +23,7 @@ import inventario as inv
 import pagina
 import pagina_ui
 
-VERSION = "1.7"
+VERSION = "1.8"
 
 if "__compiled__" in globals():
     BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -681,7 +681,7 @@ class App:
         if self.midiendo or not os.path.isfile(exe):
             return
         self.midiendo = True
-        self.btn_ssd.configure(state="disabled", text="Midiendo lectura y escritura del SSD...")
+        self.btn_ssd.configure(state="disabled", text="Midiendo lectura y escritura del SSD (2 a 3 minutos por disco)...")
 
         def hilo():
             b = b""
@@ -799,7 +799,7 @@ class App:
             return
         if self.midiendo and self._es_pc():
             self.guardar_luego = True
-            self.estado("Se guarda solo cuando termine la prueba del SSD (cerca de medio minuto por disco). No saques la memoria.", "#b06000")
+            self.estado("Se guarda solo cuando termine la prueba del SSD (2 a 3 minutos por disco). No saques la memoria.", "#b06000")
             return
         emp.fijar_orden(self.var_orden.get())
         self.var_orden.set(emp.orden.get("orden", ""))     # como la muestra la página: OD-0012

@@ -1,4 +1,4 @@
-# PRUEBAS v24.3 — recorrido de diagnóstico con evidencia automática
+# PRUEBAS v24.4 — recorrido de diagnóstico con evidencia automática
 
 `PRUEBAS.exe` guía al técnico por todas las pruebas de un equipo, **detecta sola** todo lo que se puede detectar
 y **toma una foto de la pantalla** como evidencia de cada prueba. Al terminar deja el checklist en HTML con las
@@ -35,7 +35,7 @@ Las pruebas usan programas hechos en Rust (`src\propias`). Los de otras marcas s
 
 | Programa | Qué hace | Antes |
 |---|---|---|
-| `discos.exe` | Estado SMART de todos los discos, lectura y escritura con gráfica (**solo SSD**) y revisión de superficie | CrystalDiskInfo, Hard Disk Sentinel, HD Tune |
+| `discos.exe` | Estado SMART de todos los discos, lectura y escritura con gráfica (**solo SSD**, 2 a 3 minutos por disco; la gráfica escribe 16 GB como mucho) y revisión de superficie | CrystalDiskInfo, Hard Disk Sentinel, HD Tune |
 | `temperaturas.exe` | Procesador, video, discos y placa: ahora, mínima y máxima | HWMonitor |
 | `teclado.exe`, `pantalla.exe`, `sonido.exe` (`--mic`) | Teclas, colores, parlantes y micrófono | varios |
 | `estres.exe` | Esfuerzo de procesador, RAM, video y memoria de video; comprueba los resultados | Prime95, FurMark, OCCT |

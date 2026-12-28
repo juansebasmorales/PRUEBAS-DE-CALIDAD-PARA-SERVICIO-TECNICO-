@@ -30,7 +30,7 @@ import pagina_ui
 import reporte
 import ventanas as win
 
-VERSION = "24.3"
+VERSION = "24.4"
 
 if "__compiled__" in globals():
     BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -1773,7 +1773,7 @@ class App:
         """Lee lo que midió el programa propio de discos. Se aprueba sola si terminó y no hubo errores."""
         discos = self._resultado("hdtune").get("discos")
         if discos is None:
-            return False, "Midiendo lectura y escritura del SSD..."
+            return False, "Midiendo lectura y escritura del SSD (2 a 3 minutos por disco)..."
         if not discos:
             return False, "⚠ No se encontró ningún SSD interno"
         partes, bien = [], True

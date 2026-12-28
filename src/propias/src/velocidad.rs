@@ -14,6 +14,11 @@ use windows_sys::Win32::Storage::FileSystem::*;
 
 pub const MB: u64 = 1 << 20;
 pub const PUNTOS: usize = 120;
+/// Cada punto de la gráfica dura esto: 120 puntos = un minuto de lectura y hasta un minuto de escritura.
+const POR_PUNTO: Duration = Duration::from_millis(500);
+/// Tope de lo que escribe la gráfica, para no gastar el SSD del cliente (menos si el disco ya está en riesgo).
+const TOPE_ESCRITURA: u64 = 16 << 30;
+const TOPE_EN_RIESGO: u64 = 2 << 30;
 pub const CELDAS: usize = 1200;
 
 /// Estado de cada cuadro de la superficie.
@@ -29,6 +34,10 @@ pub struct Prueba {
     pub avance: f32,
     pub hecha: bool,
     pub curva: Vec<f32>,
+    /// escritura seguida en el archivo temporal, de principio a fin de la prueba
+    pub curva_escritura: Vec<f32>,
+    /// la curva de lectura salió del archivo temporal (sin administrador no se puede leer el disco directo)
+    pub en_archivo: bool,
     /// (posición 0..1, milisegundos) de cada lectura suelta
     pub accesos: Vec<(f32, f32)>,
     pub acceso_ms: Option<f64>,
@@ -46,27 +55,21 @@ pub struct Prueba {
 }
 
 impl Prueba {
-    pub fn promedio(&self) -> Option<f64> {
-        let v: Vec<f64> = self.curva.iter().filter(|x| **x > 0.0).map(|x| *x as f64).collect();
-        (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
-    }
-
-    pub fn minimo(&self) -> Option<f64> {
-        self.curva.iter().map(|x| *x as f64).reduce(f64::min)
-    }
-
-    pub fn maximo(&self) -> Option<f64> {
-        self.curva.iter().map(|x| *x as f64).reduce(f64::max)
+    /// (mínimo, máximo, promedio) de una curva
+    pub fn resumen(curva: &[f32]) -> (Option<f64>, Option<f64>, Option<f64>) {
+        let v = || curva.iter().map(|x| *x as f64);
+        (v().reduce(f64::min), v().reduce(f64::max), (!curva.is_empty()).then(|| v().sum::<f64>() / curva.len() as f64))
     }
 
     pub fn json(&self, d: &Disco) -> String {
         let n = |v: Option<f64>| json_num(v.map(|x| (x * 100.0).round() / 100.0));
+        let (l, e) = (Self::resumen(&self.curva), Self::resumen(&self.curva_escritura));
         let avisos: Vec<String> = self.avisos.iter().map(|a| json_txt(a)).collect();
         format!("{{\"numero\":{},\"modelo\":{},\"tipo\":{},\"gb\":{},\"hecha\":{},\"promedio\":{},\"minimo\":{},\
-                 \"maximo\":{},\"acceso_ms\":{},\"lectura\":{},\"escritura\":{},\"lectura_4k\":{},\
+                 \"maximo\":{},\"escritura_minimo\":{},\"escritura_maximo\":{},\"escritura_promedio\":{},\"acceso_ms\":{},\"lectura\":{},\"escritura\":{},\"lectura_4k\":{},\
                  \"escritura_4k\":{},\"errores\":{},\"avisos\":[{}]}}",
-                d.numero, json_txt(&d.modelo), json_txt(d.tipo()), d.gb(), self.hecha, n(self.promedio()),
-                n(self.minimo()), n(self.maximo()), n(self.acceso_ms), n(self.lectura), n(self.escritura),
+                d.numero, json_txt(&d.modelo), json_txt(d.tipo()), d.gb(), self.hecha, n(l.2), n(l.0), n(l.1),
+                n(e.0), n(e.1), n(e.2), n(self.acceso_ms), n(self.lectura), n(self.escritura),
                 n(self.lectura_4k), n(self.escritura_4k), self.errores, avisos.join(","))
     }
 }
@@ -143,21 +146,22 @@ pub fn velocidad(d: &Disco, c: &Arc<Control>, escribir: bool) {
 fn lectura_directa(d: &Disco, c: &Control) {
     c.fase("Lectura de principio a fin del disco", 0.0);
     let Some(mut l) = Lector::abrir(d.numero, MB as usize) else {
-        c.con(|p| p.avisos.push("La gráfica de lectura necesita abrir el programa como administrador".into()));
-        return;
+        return c.con(|p| p.en_archivo = true);
     };
-    let trozos = 24;
     let antes = l.movidos();
     let paso = d.bytes / PUNTOS as u64;
+    let mut propios = 0u64;
     for i in 0..PUNTOS as u64 {
-        if !c.sigue() {
-            return;
-        }
-        let base = (i * paso).min(d.bytes.saturating_sub((trozos + 2) * MB)) / MB * MB;
+        let base = (i * paso).min(d.bytes.saturating_sub(26 * MB)) / MB * MB;
+        let largo = (paso / MB).min((d.bytes - base) / MB).max(2); // lo que mide el tramo de este punto
         let _ = l.leer(base, MB as usize); // el primero no se cuenta
-        let (t, mut leidos) = (Instant::now(), 0u64);
-        for k in 1..=trozos {
-            match l.leer(base + k * MB, MB as usize) {
+        propios += MB;
+        let (t, mut leidos, mut k) = (Instant::now(), 0u64, 1u64);
+        while t.elapsed() < POR_PUNTO {
+            if !c.sigue() {
+                return;
+            }
+            match l.leer(base + k % largo * MB, MB as usize) {
                 Ok(()) => leidos += MB,
                 Err(e) => {
                     c.con(|p| p.errores += 1);
@@ -168,7 +172,9 @@ fn lectura_directa(d: &Disco, c: &Control) {
                     }
                 }
             }
+            k += 1;
         }
+        propios += leidos;
         let v = leidos as f64 / 1e6 / t.elapsed().as_secs_f64().max(1e-6);
         c.con(|p| {
             p.curva.push(v as f32);
@@ -176,7 +182,6 @@ fn lectura_directa(d: &Disco, c: &Control) {
         });
     }
     // si otro programa usó el disco mientras se medía, el resultado sale bajo sin que el disco tenga la culpa
-    let propios = PUNTOS as u64 * (trozos + 1) * MB;
     if let (Some(a), Some(b)) = (antes, l.movidos()) {
         let ajenos = b.wrapping_sub(a).saturating_sub(propios);
         if ajenos > propios / 7 {
@@ -286,6 +291,35 @@ fn medir(ruta: &str, largo: u64, bloque: usize, hilos: u64, seguido: bool, escri
     }
 }
 
+/// Una curva de PUNTOS leyendo o escribiendo seguido el archivo temporal, sin pasar de 'tope' bytes en total.
+fn curva(a: &Archivo, largo: u64, b: &Buf, escribir: bool, tope: u64, c: &Control) -> Result<(), u32> {
+    let por_punto = tope / PUNTOS as u64;
+    let mut pos = 0u64;
+    for i in 0..PUNTOS {
+        let (t, mut n) = (Instant::now(), 0u64);
+        while t.elapsed() < POR_PUNTO && n < por_punto {
+            if !c.sigue() {
+                return Ok(());
+            }
+            a.mover(pos, b, MB as usize, escribir)?;
+            pos = (pos + MB) % largo;
+            n += MB;
+        }
+        let v = (n as f64 / 1e6 / t.elapsed().as_secs_f64().max(1e-6)) as f32;
+        c.con(|p| {
+            let f = (i + 1) as f32 / PUNTOS as f32;
+            if escribir {
+                p.curva_escritura.push(v);
+                p.avance = 0.45 + 0.35 * f;
+            } else {
+                p.curva.push(v);
+                p.avance = 0.4 * f;
+            }
+        });
+    }
+    Ok(())
+}
+
 fn archivo(d: &Disco, c: &Arc<Control>, escribir: bool) {
     let aviso = |t: String| c.con(|p| p.avisos.push(t));
     if !escribir {
@@ -317,7 +351,7 @@ fn archivo(d: &Disco, c: &Arc<Control>, escribir: bool) {
         Ok(a) => a,
         Err(e) => return aviso(format!("Sin escritura: no se pudo crear el archivo temporal en {raiz} (error {e})")),
     };
-    c.fase("Preparando archivo temporal", 0.45);
+    c.fase("Preparando archivo temporal", 0.42);
     let Some(b) = Buf::nuevo(MB as usize) else { return };
     let mut az = Azar::nuevo(3);
     for i in 0..largo / MB {
@@ -330,7 +364,21 @@ fn archivo(d: &Disco, c: &Arc<Control>, escribir: bool) {
         if let Err(e) = dueno.mover(i * MB, &b, MB as usize, true) {
             return aviso(format!("Falló la escritura en {raiz} (error {e})"));
         }
-        c.con(|p| p.avance = 0.45 + 0.1 * (i * MB) as f32 / largo as f32);
+        c.con(|p| p.avance = 0.42 + 0.03 * (i * MB) as f32 / largo as f32);
+    }
+    if c.p.lock().unwrap().en_archivo {
+        aviso("Sin administrador: la lectura se midió en el archivo temporal, no en todo el disco".into());
+        c.fase("Lectura seguida (1 minuto)", 0.0);
+        if let Err(e) = curva(&dueno, largo, &b, false, u64::MAX, c) {
+            c.con(|p| p.errores += 1);
+            return aviso(format!("Falló la lectura en {raiz} (error {e})"));
+        }
+    }
+    c.fase("Escritura seguida (hasta 1 minuto)", 0.45);
+    let tope = if d.salud == Salud::Riesgo { TOPE_EN_RIESGO } else { TOPE_ESCRITURA };
+    if let Err(e) = curva(&dueno, largo, &b, true, tope, c) {
+        c.con(|p| p.errores += 1);
+        return aviso(format!("Falló la escritura en {raiz} (error {e})"));
     }
     type Destino = fn(&mut Prueba) -> &mut Option<f64>;
     let tareas: [(&str, usize, u64, bool, bool, Destino); 6] = [
@@ -345,8 +393,8 @@ fn archivo(d: &Disco, c: &Arc<Control>, escribir: bool) {
         if !c.sigue() {
             return;
         }
-        c.fase(nombre, 0.55 + 0.075 * i as f32);
-        match medir(&ruta, largo, bloque, hilos, seguido, esc, if bloque > 4096 { 4.0 } else { 2.5 }, c) {
+        c.fase(nombre, 0.8 + 0.033 * i as f32);
+        match medir(&ruta, largo, bloque, hilos, seguido, esc, if bloque == 4096 { 4.0 } else if esc { 4.0 } else { 8.0 }, c) {
             Ok(v) => c.con(|p| *destino(p) = Some(v)),
             Err(e) => {
                 c.con(|p| p.errores += 1);
@@ -424,6 +472,12 @@ pub fn superficie(d: &Disco, c: &Control, completa: bool) {
 mod pruebas {
     use super::*;
 
+    fn b_mb() -> Buf {
+        let b = Buf::nuevo(MB as usize).unwrap();
+        llenar(&b, &mut Azar::nuevo(5));
+        b
+    }
+
     /// Escribe de verdad en la carpeta temporal y comprueba que no quede el archivo.
     #[test]
     fn archivo_temporal_se_borra_solo() {
@@ -442,6 +496,11 @@ mod pruebas {
             assert_eq!(x, y);
             let c = Arc::new(Control::default());
             assert!(medir(&r, MB, 4096, 4, false, true, 0.2, &c).unwrap() > 0.0);
+            // la curva no pasa del tope de escritura y deja todos sus puntos
+            curva(&a, MB, &b_mb(), true, PUNTOS as u64 * 2 * MB, &c).unwrap();
+            let p = c.p.lock().unwrap().clone();
+            assert_eq!(p.curva_escritura.len(), PUNTOS);
+            assert!(p.curva.is_empty() && Prueba::resumen(&p.curva_escritura).0.unwrap() > 0.0);
             assert!(ruta.exists());
         }
         assert!(!ruta.exists());

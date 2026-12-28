@@ -196,7 +196,7 @@ def medir_ssd(exe: str, al_abrir=lambda proceso: None) -> bytes:
             p = subprocess.Popen([exe, "--medir", d, "--sin-admin"], creationflags=detectar.SIN_VENTANA)
             al_abrir(p)
             try:
-                p.wait(420)
+                p.wait(1800)     # 2 a 3 minutos por disco
             except subprocess.TimeoutExpired:
                 p.kill()
                 p.wait(10)

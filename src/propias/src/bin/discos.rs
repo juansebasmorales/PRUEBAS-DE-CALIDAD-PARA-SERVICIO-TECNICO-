@@ -280,7 +280,7 @@ impl App {
             l.boton(8, w - 338, 110, 112, 28, "Solo lectura", CLARO);
         }
         self.avance(l, &p);
-        // gráfica: línea = velocidad a lo largo del disco; puntos = tiempo de acceso
+        // gráfica: azul = lectura a lo largo del disco; naranja = escritura seguida; puntos = tiempo de acceso
         let (gx, gy, gw, gh) = (66, 200, w - 66 - 48 - 176, (h - 200 - 218).max(80));
         l.rect(18, 180, w - 36, gh + 44, 0x10151c);
         // escala redonda, para que se lea en la foto
@@ -288,7 +288,8 @@ impl App {
             let b = 10f64.powf(v.max(0.01).log10().floor());
             [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0].iter().map(|k| k * b).find(|x| *x >= v).unwrap()
         };
-        let techo = redondo(p.maximo().unwrap_or(100.0) * 1.08);
+        let (lec, esc) = (Prueba::resumen(&p.curva), Prueba::resumen(&p.curva_escritura));
+        let techo = redondo(lec.1.into_iter().chain(esc.1).reduce(f64::max).unwrap_or(100.0) * 1.08);
         // el tope de ms deja fuera el 2 % más lento: un pico solo no aplasta la gráfica (se pinta arriba)
         let mut ms: Vec<f32> = p.accesos.iter().map(|a| a.1).collect();
         ms.sort_by(f32::total_cmp);
@@ -305,7 +306,7 @@ impl App {
                 l.texto(18, y - 8, gx - 24, 16, &eje(techo * k as f64 / 10.0, techo), 11, false, 0x9fb3c8, Lado::Der);
                 l.texto(gx + gw + 4, y - 8, 44, 16, &eje(techo_ms * k as f64 / 10.0, techo_ms), 11, false, 0x9fb3c8, Lado::Izq);
                 let gb = self.discos[self.sel].gb() * k as u64 / 10;
-                let t = if k == 10 { format!("{} GB", miles(gb)) } else { miles(gb) };
+                let t = if p.en_archivo { format!("{} %", k * 10) } else if k == 10 { format!("{} GB", miles(gb)) } else { miles(gb) };
                 l.texto(x - 40, gy + gh + 4, 80, 16, &t, 11, false, 0x9fb3c8, Lado::Centro);
             }
         }
@@ -313,22 +314,27 @@ impl App {
             let y = 1.0 - (*m as f64 / techo_ms).min(1.0);
             l.rect(gx + (gw as f32 * x) as i32 - 1, gy + (gh as f64 * y) as i32 - 1, 3, 3, 0xffd54a);
         }
-        let pts: Vec<(f32, f32)> = p.curva.iter().enumerate()
-            .map(|(i, v)| (gx as f32 + gw as f32 * i as f32 / (PUNTOS - 1) as f32,
-                           gy as f32 + gh as f32 * (1.0 - *v / techo as f32))).collect();
-        l.lineas(&pts, 0x4da3ff, 2);
-        if p.curva.is_empty() {
-            l.texto(gx, gy, gw, gh, if p.corriendo { "" } else if p.hecha { "Sin gráfica: necesita administrador" }
+        for (curva, color) in [(&p.curva, 0x4da3ff), (&p.curva_escritura, 0xff9f43)] {
+            let pts: Vec<(f32, f32)> = curva.iter().enumerate()
+                .map(|(i, v)| (gx as f32 + gw as f32 * i as f32 / (PUNTOS - 1) as f32,
+                               gy as f32 + gh as f32 * (1.0 - *v / techo as f32))).collect();
+            l.lineas(&pts, color, 2);
+        }
+        l.texto(gx, 182, gw / 2, 16, "— Lectura", 11, true, 0x4da3ff, Lado::Centro);
+        l.texto(gx + gw / 2, 182, gw / 2, 16, "— Escritura seguida", 11, true, 0xff9f43, Lado::Centro);
+        if p.curva.is_empty() && p.curva_escritura.is_empty() {
+            l.texto(gx, gy, gw, gh, if p.corriendo { "" } else if p.hecha { "Sin gráfica" }
                     else { "Pulsa «Medir lectura y escritura»" }, 15, false, 0x9fb3c8,
                     Lado::Centro);
         }
         let vel = |x: Option<f64>| x.map_or("—".to_string(), |x| format!("{x:.1} MB/s"));
         let acc = p.acceso_ms.map_or("—".to_string(), |m| if m < 1.0 { format!("{m:.3} ms") } else { format!("{m:.1} ms") });
         let px = w - 18 - 168;
-        let sep = (gh + 30) / 5;
-        for (i, (t, v, c)) in [("Mínimo", vel(p.minimo()), 0x4da3ff), ("Máximo", vel(p.maximo()), 0x4da3ff),
-                               ("Promedio", vel(p.promedio()), 0x4da3ff), ("Tiempo de acceso", acc, 0xffd54a),
-                               ("Errores de lectura", p.errores.to_string(), if p.errores > 0 { ROJO } else { 0x7ddc8a })].into_iter().enumerate() {
+        let sep = (gh + 34) / 8;
+        for (i, (t, v, c)) in [("Lectura mínima", vel(lec.0), 0x4da3ff), ("Lectura máxima", vel(lec.1), 0x4da3ff),
+                               ("Lectura promedio", vel(lec.2), 0x4da3ff), ("Escritura mínima", vel(esc.0), 0xff9f43),
+                               ("Escritura máxima", vel(esc.1), 0xff9f43), ("Escritura promedio", vel(esc.2), 0xff9f43), ("Tiempo de acceso", acc, 0xffd54a),
+                               ("Errores", p.errores.to_string(), if p.errores > 0 { ROJO } else { 0x7ddc8a })].into_iter().enumerate() {
             let y = 186 + i as i32 * sep;
             l.texto(px, y, 160, 16, t, 11, false, 0x9fb3c8, Lado::Izq);
             l.texto(px, y + 14, 160, 24, &v, 17, true, c, Lado::Izq);
