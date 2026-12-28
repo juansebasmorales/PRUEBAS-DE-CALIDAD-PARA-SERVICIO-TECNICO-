@@ -1,4 +1,4 @@
-# PRUEBAS v24.1 — recorrido de diagnóstico con evidencia automática
+# PRUEBAS v24.2 — recorrido de diagnóstico con evidencia automática
 
 `PRUEBAS.exe` guía al técnico por todas las pruebas de un equipo, **detecta sola** todo lo que se puede detectar
 y **toma una foto de la pantalla** como evidencia de cada prueba. Al terminar deja el checklist en HTML con las
@@ -81,7 +81,9 @@ instalados y las licencias (solo lee, no instala nada). El técnico pone código
 
 - Lo que el PC traiga escrito se llena solo: etiqueta de inventario de la BIOS, descripción de Windows, nombre de quien lo usa y,
   en un dominio, sede y área. El técnico lo revisa. Internet y cargador se marcan solos si están funcionando.
-- **Elegir en la página**: una orden o directo a la empresa. Sin internet se escribe el número de la orden y se enlaza al enviar. Todos los equipos de
+- **Elegir en la página**: una orden o directo a la empresa. Sin internet se escribe el número de la orden y se enlaza al enviar.
+  Solo sirven las OD abiertas. Si la página rechaza un equipo se muestra su motivo y no se reenvía solo: se corrige y se pulsa
+  **Enviar pendientes**. Todos los equipos de
   la visita quedan en esa orden y en su empresa. Otra visita usa otra orden y no cambia la anterior.
 - La empresa, la orden, la sede y el área se recuerdan para el siguiente equipo. Volver a guardar el mismo equipo lo actualiza.
 - En `Levantamientos\<Empresa>\` quedan la ficha PDF de cada equipo, el reporte general en PDF y el inventario para Excel.
@@ -89,7 +91,7 @@ instalados y las licencias (solo lee, no instala nada). El técnico pone código
   y los de acceso remoto. **Nunca guarda claves de producto**, solo el tipo y el estado de cada licencia.
 - Califica cada equipo: Bueno, Requiere atención o Crítico, con lo que se recomienda.
 - Pide administrador; si la empresa no lo da, sigue, pero discos, cifrado y TPM pueden salir sin dato.
-- Usa la misma conexión con la página (clave y PIN de `config.json`). El contrato está en `PROMPT_PAGINA_LEVANTAMIENTO.md`;
+- Usa la misma conexión con la página (clave y PIN de `config.json`). El contrato está en `PROMPT_PAGINA_LEVANTAMIENTO.md` (la página lo cumple desde el 28/12/2026);
   sin internet queda pendiente y se manda con **Enviar pendientes**.
 - `Levantamientos` nunca se publica en Drive ni en GitHub.
 

@@ -10,15 +10,21 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
-ORDENES = [{"id": "o12", "orden": "OD-0012", "cliente": "Demo", "estado": "abierta"},
-           {"id": "o13", "orden": "OD-0013", "cliente": "Demo", "estado": "abierta"},
-           {"id": "s12", "orden": "OS-0012", "cliente": "Otro", "estado": "abierta"}]
-CLIENTE = {"o12": "c1", "o13": "c1", "s12": "c2"}
+def _od(i, numero, levantados=0):     # como la manda la página de verdad
+    return {"id": i, "orden": numero, "lista": [], "equipo": {"tipo": "", "marca": "", "serie": "", "modelo": ""},
+            "cliente": "Demo", "estado": "dom_atencion", "estado_nombre": "Domicilio en atención", "domicilio": True,
+            "levantados": levantados, "tipo_orden": "OD"}
+
+
+ORDENES = [_od("o12", "OD-0012", 3), _od("o13", "OD-0013"),
+           {"id": "s14", "orden": "OS-0014", "lista": [{"id": "p01"}], "cliente": "Otro", "estado": "abierta", "tipo_orden": "OS"}]
+EQUIPO_1 = {**_od("o12e1", "OD-0012 · equipo 1"), "lista": [{"id": "p01"}]}
+CLIENTE = {"o12": "c1", "o13": "c1"}
 
 
 class Pagina(BaseHTTPRequestHandler):
     """Cumple el contrato propuesto: listar y buscar (los de siempre), poliza_equipo, PUT del archivo y poliza_confirmar."""
-    equipos, envios, archivos, cortar = {}, {}, {}, False
+    equipos, envios, archivos, cortar, rechazados = {}, {}, {}, False, []
 
     def log_message(self, *a):
         pass
@@ -42,12 +48,16 @@ class Pagina(BaseHTTPRequestHandler):
             if Pagina.cortar:
                 return self._json(503, {"ok": False, "motivo": "caída"})
             q = d.get("texto") or d.get("orden") or ""
-            return self._json(200, {"ok": True, "ordenes": [o for o in ORDENES if q.lstrip("ODS-0") in o["orden"]]})
+            return self._json(200, {"ok": True, "ordenes": [
+                o for o in ORDENES + ([] if d.get("programa") == "LEVANTAMIENTO" else [EQUIPO_1])
+                if q.lstrip("ODS-0") in o["orden"]]})
         if d["accion"] == "poliza_clientes":
             return self._json(200, {"ok": True, "clientes": [{"id": "c1", "nombre": "Empresa Demo S.A.S.", "poliza": None}]})
         if d["accion"] == "poliza_equipo":
             if Pagina.cortar:
                 return self._json(503, {"ok": False, "motivo": "caída"})
+            if d.get("orden_id") == "s14":
+                return self._json(409, {"ok": False, "motivo": "Esta orden no es de levantamiento"})
             e = d["equipo"]
             k = (CLIENTE[d["orden_id"]] if "orden_id" in d else d["cliente_id"], e["serie"] or e["huella"] or d["ficha"]["codigo"])
             r = "actualizado" if k in Pagina.equipos else "creado"
@@ -57,7 +67,7 @@ class Pagina(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "equipo_id": "e" + k[1], "resultado": r, "subir": {"0": url}})
         if d["accion"] == "poliza_confirmar":
             falta = len(Pagina.archivos.get(d["envio_id"], b"")) != Pagina.envios[d["envio_id"]]
-            return self._json(200, {"ok": True, "pendientes": ["0"] if falta else []})
+            return self._json(200, {"ok": True, "pendientes": [0] if falta else [], "rechazados": Pagina.rechazados})
         return self._json(400, {"ok": False, "motivo": "Acción desconocida"})
 
 
@@ -245,7 +255,7 @@ class Guardar(unittest.TestCase):
 class Enviar(Guardar):
     def setUp(self):
         super().setUp()
-        Pagina.equipos, Pagina.envios, Pagina.archivos, Pagina.cortar = {}, {}, {}, False
+        Pagina.equipos, Pagina.envios, Pagina.archivos, Pagina.cortar, Pagina.rechazados = {}, {}, {}, False, []
         self.emp.enlazar("OD-0012", "o12")
 
     def test_envia_actualiza_y_no_repite(self):
@@ -272,14 +282,50 @@ class Enviar(Guardar):
         self.guardar(equipo())
         with self.assertRaises(ValueError):
             inv.enviar("tp_prueba", emp, emp.pendientes()[0], "USB")
-        inv.resolver_ordenes("tp_prueba", emp)
-        self.assertEqual((emp.pendientes()[0]["orden"]["id"], emp.orden["id"]), ("o12", "o12"))   # no la OS-0012
+        self.assertEqual(inv.resolver_ordenes("tp_prueba", emp), [])
+        self.assertEqual((emp.pendientes()[0]["orden"]["id"], emp.orden["id"]), ("o12", "o12"))
         inv.enviar("tp_prueba", emp, emp.pendientes()[0], "USB")
         emp.fijar_orden("OD-9999")
         self.guardar(equipo())
-        with self.assertRaises(ValueError):
-            inv.resolver_ordenes("tp_prueba", emp)
+        self.assertIn("OD-9999", inv.resolver_ordenes("tp_prueba", emp)[0])
         self.assertEqual(len(emp.pendientes()), 1)
+
+    def test_rechazo_no_se_reenvia_solo(self):
+        self.emp.enlazar("OS-0014", "s14")
+        with self.assertRaises(pagina.ErrorPagina):
+            inv.enviar("tp_prueba", self.emp, self.guardar(equipo()), "USB")
+        f = self.emp.pendientes()[0]
+        self.assertEqual(f["envio"]["error"], "Esta orden no es de levantamiento")
+        self.assertEqual((len(inv.listos(self.emp, True)), len(inv.listos(self.emp))), (0, 1))
+        self.emp.enlazar("OD-0012", "o12")     # se corrige la orden: vuelve a ser nuevo
+        self.assertEqual(len(inv.listos(self.emp, True)), 1)
+        inv.enviar("tp_prueba", self.emp, self.emp.pendientes()[0], "USB")
+
+    def test_corte_si_se_reenvia_solo(self):
+        Pagina.cortar = True
+        with self.assertRaises(pagina.ErrorPagina):
+            inv.enviar("tp_prueba", self.emp, self.guardar(equipo()), "USB")
+        self.assertEqual(len(inv.listos(self.emp, True)), 1)
+
+    def test_pdf_rechazado_avisa(self):
+        Pagina.rechazados = [0]
+        f = self.guardar(equipo())
+        inv.enviar("tp_prueba", self.emp, f, "USB")
+        self.assertIn("PDF", f["envio"]["aviso"])
+        self.assertEqual(self.emp.pendientes(), [])
+
+    def test_tope_de_programas(self):
+        sw = {"programas": [{"nombre": str(n), "componente": n < 300, "licencia": "", "uso": "", "version": "", "editor": "",
+                             "fecha": ""} for n in range(1200)]}
+        f = self.guardar(equipo(software=sw))
+        inv.enviar("tp_prueba", self.emp, f, "USB")
+        ps = Pagina.equipos["c1", "PFDEMO01"]["equipo"]["software"]["programas"]
+        self.assertEqual((len(ps), sum(not p["componente"] for p in ps), len(f["equipo"]["software"]["programas"])), (1000, 900, 1200))
+
+    def test_cada_programa_ve_sus_filas(self):
+        self.assertEqual([o["id"] for o in inv.ordenes("tp_prueba")], ["o12", "o13"])
+        self.assertEqual([o["id"] for o in pagina.listar("tp_prueba")], ["s14", "o12e1"])
+        self.assertEqual([o["id"] for o in pagina.buscar("tp_prueba", "OD-0012")], ["o12e1"])
 
     def test_segunda_visita_no_mueve_la_primera(self):
         inv.enviar("tp_prueba", self.emp, self.guardar(equipo()), "USB")

@@ -149,7 +149,12 @@ def buscar(clave: str, texto: str = "", serie: str = "") -> list[dict]:
         campos = {"codigo": texto}
     else:
         campos = {"orden": texto}
-    return llamar(clave, "buscar", **campos).get("ordenes", [])
+    return _con_pruebas(llamar(clave, "buscar", **campos).get("ordenes", []))
+
+
+def _con_pruebas(ordenes: list[dict]) -> list[dict]:
+    """Sin la fila de la visita completa (OD), que es de LEVANTAMIENTO y no tiene pruebas; quedan sus «equipo N»."""
+    return [o for o in ordenes if o.get("lista") or "levantados" not in o]
 
 
 def es_qr(texto: str) -> bool:
@@ -159,8 +164,8 @@ def es_qr(texto: str) -> bool:
 def listar(clave: str, texto: str = "", solo_pruebas: bool = False, limite: int = 50) -> list[dict]:
     """Órdenes abiertas de la empresa (primero las que están en pruebas). 'texto' filtra por número, nombre,
     marca, modelo o serie."""
-    return llamar(clave, "listar", texto=(texto or "").strip(), solo_pruebas=bool(solo_pruebas),
-                  limite=max(1, min(100, int(limite)))).get("ordenes", [])
+    return _con_pruebas(llamar(clave, "listar", texto=(texto or "").strip(), solo_pruebas=bool(solo_pruebas),
+                               limite=max(1, min(100, int(limite)))).get("ordenes", []))
 
 
 def fecha_corta(valor) -> str:

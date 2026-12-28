@@ -626,18 +626,31 @@ def inventario_csv(fichas: list[dict], ruta: str) -> str:
 
 
 # ------------------------------------------------------------------------------------------- página
+RECHAZO = (200, 400, 404, 409, 413)     # la página dijo que no: repetir lo mismo no sirve
+MAX_PROGRAMAS = 1000
+
+
 def error_texto(e: pagina.ErrorPagina) -> str:
-    if e.codigo in (200, 400, 404, 405):   # los textos de ErrorPagina hablan de órdenes: aquí va el motivo tal cual
-        return f"La página no lo aceptó: {e.motivo}"
-    return e.para_tecnico()
+    """El motivo de la página tal cual; los errores de conexión, sin prometer que se reintenta solo."""
+    if e.codigo == 0:
+        return "Sin conexión con la página."
+    if e.codigo >= 500:
+        return "La página no respondió."
+    return e.para_tecnico() if e.codigo in (-1, 401, 429) else e.motivo
+
+
+def _buscar_ordenes(clave: str, accion: str, **campos) -> list[dict]:
+    # con 'programa' la página manda una sola fila por visita (sin él, una por cada equipo)
+    return pagina.llamar(clave, accion, programa=PROGRAMA, **campos).get("ordenes", [])
 
 
 def ordenes(clave: str, texto: str = "") -> list[dict]:
-    """Órdenes abiertas de la página; si se escribió un número que no sale en la lista, se busca directo."""
-    res = pagina.listar(clave, texto=texto, limite=100)
+    """Visitas (OD) abiertas; si se escribió un número que no sale en la lista, se busca directo."""
+    texto = texto.strip()
+    res = _buscar_ordenes(clave, "listar", texto=texto, solo_pruebas=False, limite=100)
     if not res and re.search(r"\d", texto):
-        res = pagina.buscar(clave, texto=texto)
-    return res
+        res = _buscar_ordenes(clave, "buscar", orden=texto)
+    return [o for o in res if o.get("tipo_orden", "OD") == "OD"]
 
 
 def clientes(clave: str, texto: str = "") -> list[dict]:
@@ -664,27 +677,33 @@ def misma_orden(escrita: str, de_la_pagina: str) -> bool:
     return bool(n) and n == m and (not a or a == b)
 
 
-def resolver_ordenes(clave: str, emp: Empresa) -> None:
-    """Busca en la página las órdenes que se escribieron a mano (sin internet) y las enlaza."""
+def resolver_ordenes(clave: str, emp: Empresa) -> list[str]:
+    """Enlaza las órdenes que se escribieron a mano (sin internet). -> los avisos de las que no se encontraron."""
     vistas: dict[str, dict] = {}
+    avisos = []
     for f in emp.pendientes():
         o = f.get("orden") or {}
         if o.get("id") or not o.get("orden"):
             continue
         num = o["orden"]
         if num not in vistas:
-            iguales = []
-            for texto in dict.fromkeys((num, pagina.numero_orden(num))):   # como se escribió y solo el número
-                if texto and not iguales:
-                    iguales = [x for x in pagina.buscar(clave, texto=texto) if misma_orden(num, x.get("orden", ""))]
-            if len(iguales) != 1:
-                raise ValueError(f"No se encontró la orden {num} en la página: usa «Elegir orden»")
-            vistas[num] = {"orden": iguales[0]["orden"], "id": iguales[0]["id"]}
-        f["orden"] = vistas[num]
-        emp._guardar_ficha(f)
-    if emp.orden.get("orden") in vistas:
+            iguales = {x["id"]: x for x in _buscar_ordenes(clave, "buscar", orden=num) if misma_orden(num, x.get("orden", ""))}
+            x = next(iter(iguales.values())) if len(iguales) == 1 else None
+            vistas[num] = {"orden": x["orden"], "id": x["id"]} if x else {}
+            if not x:
+                avisos.append(f"No se encontró abierta la orden {num}: usa «Elegir en la página».")
+        if vistas[num]:
+            f["orden"] = vistas[num]
+            emp._guardar_ficha(f)
+    if vistas.get(emp.orden.get("orden")):
         emp.datos["orden"] = vistas[emp.orden["orden"]]
         _escribir(os.path.join(emp.carpeta, "empresa.json"), emp.datos)
+    return avisos
+
+
+def listos(emp: Empresa, solo_nuevos: bool = False) -> list[dict]:
+    """Pendientes que ya tienen a dónde ir. 'solo_nuevos': sin los que la página rechazó (esos, solo con el botón)."""
+    return [f for f in emp.pendientes() if con_destino(f) and not (solo_nuevos and f["envio"].get("rechazado"))]
 
 
 def enviar(clave: str, emp: Empresa, f: dict, pc: str) -> dict:
@@ -696,11 +715,15 @@ def enviar(clave: str, emp: Empresa, f: dict, pc: str) -> dict:
     pdf = os.path.join(emp.carpeta, "fichas", f["clave"] + ".pdf")
     if not os.path.isfile(pdf):
         ficha_pdf(emp.nombre, f, pdf)
+    eq = f["equipo"]
+    lista = (eq.get("software") or {}).get("programas") or []
+    if len(lista) > MAX_PROGRAMAS:     # el tope de la página: salen primero los componentes
+        eq = {**eq, "software": {**eq["software"], "programas": sorted(lista, key=lambda p: p["componente"])[:MAX_PROGRAMAS]}}
     archivo = {"nombre": f"ficha-{f['clave']}.pdf", "tipo": "application/pdf", "tam": os.path.getsize(pdf)}
     try:
         r = pagina.llamar(clave, "poliza_equipo", **destino, empresa=emp.nombre, envio_id=f["envio"]["id"], pc=pc,
                           programa=PROGRAMA, version=f["version"], fecha=f["fecha"], tecnico=f["tecnico"],
-                          equipo=f["equipo"], ficha=f["ficha"], revision=f["revision"], calificacion=f["calificacion"],
+                          equipo=eq, ficha=f["ficha"], revision=f["revision"], calificacion=f["calificacion"],
                           hallazgos=f["hallazgos"], archivos=[archivo])
         for _pos, url in (r.get("subir") or {}).items():
             pagina.subir(url, pdf, archivo["tipo"])
@@ -708,11 +731,14 @@ def enviar(clave: str, emp: Empresa, f: dict, pc: str) -> dict:
         if c.get("pendientes"):
             raise pagina.ErrorPagina(503, "La ficha no terminó de llegar a la página")
     except pagina.ErrorPagina as e:
-        f["envio"].update(estado="pendiente", error=error_texto(e))
+        f["envio"].update(estado="pendiente", error=error_texto(e), rechazado=e.codigo in RECHAZO)
         emp._guardar_ficha(f)
         raise
     f["envio"].update(estado="confirmado", equipo_id=r.get("equipo_id"), accion=r.get("resultado"),
                       fecha=time.strftime("%Y-%m-%d %H:%M:%S"))
-    f["envio"].pop("error", None)
+    for k in ("error", "rechazado"):
+        f["envio"].pop(k, None)
+    if c.get("rechazados"):
+        f["envio"]["aviso"] = "La página guardó el equipo, pero no aceptó su ficha en PDF."
     emp._guardar_ficha(f)
     return r

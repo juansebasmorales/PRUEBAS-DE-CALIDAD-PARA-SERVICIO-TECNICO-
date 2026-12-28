@@ -22,7 +22,7 @@ import inventario as inv
 import pagina
 import pagina_ui
 
-VERSION = "1.2"
+VERSION = "1.3"
 
 if "__compiled__" in globals():
     BASE = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -121,10 +121,12 @@ class Elegir:
         self.caja.delete(0, "end")
         for c in res:
             self.caja.insert("end", "   ".join(x for x in (c.get("orden"), c.get("cliente"), c.get("nombre"),
-                                                           c.get("estado_nombre") or c.get("estado")) if x))
+                                                           c.get("estado_nombre") or c.get("estado"),
+                                                           f"{c['levantados']} equipo(s)" if c.get("levantados") else "")
+                                               if x))
         self.lbl.configure(text=msg or (f"{len(res)} orden(es). Elige la de esta visita." if res and orden else
                                         f"{len(res)} empresa(s). Elige la que corresponde." if res else
-                                        "No hay órdenes abiertas con ese dato. Se crean en la página." if orden else
+                                        "No hay órdenes de visita (OD) abiertas con ese dato. Se crean en la página." if orden else
                                         "No hay empresas con póliza con ese nombre. Se crean en la página."),
                            fg=GRIS if res else "#d93025")
         if res:
@@ -522,9 +524,9 @@ class App:
         self.estado(f"Guardado: {f['clave']} ({f['calificacion']}). Ya puedes pasar al siguiente equipo." + aviso,
                     "#b06000" if aviso else COLOR["Bueno"])
         if self.clave_pagina and inv.con_destino(f):
-            self._enviar()
+            self._enviar(solo_nuevos=True)
 
-    def _enviar(self):
+    def _enviar(self, solo_nuevos=False):
         emp = self._empresa()
         if self.enviando or not emp:
             return
@@ -534,10 +536,11 @@ class App:
             return
         if not self._con_clave():
             return
-        if not all(map(inv.con_destino, fichas)):
+        if not solo_nuevos and not all(map(inv.con_destino, fichas)):
             self.estado("Elige la orden o la empresa de estos equipos y vuelve a enviar.", "#b06000")
             Elegir(self, self._enlazar, self.var_orden.get())
             return
+        fichas = inv.listos(emp, solo_nuevos)
         self.enviando = True
         self.btn_enviar.configure(state="disabled")
         clave, pc = self.clave_pagina, (self.cfg.get("pagina") or {}).get("pc", "USB taller")
@@ -545,12 +548,16 @@ class App:
         def hilo():
             bien, errores = 0, []
             try:
-                inv.resolver_ordenes(clave, emp)
-                for n, f in enumerate(emp.pendientes(), 1):
+                errores += inv.resolver_ordenes(clave, emp)
+                for n, f in enumerate(inv.listos(emp, solo_nuevos), 1):
+                    if f["orden"].get("orden") and not f["orden"].get("id"):
+                        continue     # ya va el aviso de que esa orden no se encontró
                     self.ui_async(self.estado, f"Enviando {n} de {len(fichas)}: {f['clave']}...")
                     try:
                         inv.enviar(clave, emp, f, pc)
                         bien += 1
+                        if f["envio"].get("aviso"):
+                            errores.append(f"{f['clave']}: {f['envio']['aviso']}")
                     except pagina.ErrorPagina as e:
                         errores.append(f"{f['clave']}: {inv.error_texto(e)}")
                         if e.reintentar or e.codigo == 401:    # sin conexión o clave mala: los demás fallarían igual
@@ -569,7 +576,8 @@ class App:
         self.btn_enviar.configure(state="normal")
         self._cambio_empresa()
         if errores:
-            self.estado(f"Enviados {bien} de {total}. {errores[0]} Lo demás queda guardado para reintentar.", "#d93025")
+            self.estado(f"Enviados {bien} de {total}. {errores[0].rstrip('.')}."
+                        + (" Lo que falta queda guardado." if bien < total else ""), "#d93025")
         else:
             self.estado(f"Listo: {bien} equipo(s) en la página.", COLOR["Bueno"])
 
